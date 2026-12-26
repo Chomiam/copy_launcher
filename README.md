@@ -1,2 +1,69 @@
-# copy_launcher
-Lanceur de jeux Windows (`.exe`) pour Linux, en GTK4 (gtk-rs) independant
+# Copy Launcher
+
+Lanceur de jeux Windows (`.exe`) pour Linux, en GTK4 (gtk-rs) :
+
+- un préfixe Proton/Wine **indépendant par jeu** ;
+- scan des bibliothèques Steam, Heroic et Faugus ;
+- téléchargement automatique des trainers FLiNG (flingtrainer.us) ;
+- installation de WeMod (login partagé entre les jeux) ;
+- synchronisation des sauvegardes avec le préfixe Steam du jeu ;
+- **dossier de données configurable** : par défaut `~/.copy_launcher` (dossier caché du dossier personnel), déplaçable depuis l'interface.
+
+## Dossier de données
+
+Contient `games.json`, `prefixes/`, `trainers/`, `wemod/` (et `bin/`, `LISEZMO.txt` dans la distribution portable).
+
+Ordre de détection au lancement :
+
+1. `COPY_LAUNCHER_HOME=<chemin>` (variable d'environnement, prioritaire) ;
+2. dossier choisi dans l'interface (**📁 Données**), enregistré dans `~/.config/copy_launcher/config.json` ;
+3. dossier du programme ou son parent s'il contient `games.json` / `prefixes/` (distribution portable `copy_launcher-dist/`) ;
+4. `~/.copy_launcher` (défaut) — ou l'ancien emplacement `~/.local/share/copy_launcher` s'il contient déjà des données.
+
+Le bouton **📁 Données** de la barre du haut ouvre une fenêtre pour choisir un autre
+dossier et déplacer les données existantes (`games.json`, `prefixes/`, `trainers/`,
+`wemod/`, `bin/`, `LISEZMO.txt`…). Le choix est enregistré et prend effet au
+prochain lancement (« Réinitialiser » revient à la détection auto).
+
+En ligne de commande :
+
+```sh
+copy_launcher --data-root                      # affiche le dossier de données courant
+copy_launcher --move-data-root ~/Jeux/cl      # déplace les données vers un autre dossier
+```
+
+## Installation
+
+- Solus : `sudo eopkg install copy_launcher-1.1.0-1-1-x86_64.eopkg`
+- Debian/Ubuntu : `sudo apt install ./copy_launcher_1.1.0-1_amd64.deb`
+- Fedora/RHEL/openSUSE : `sudo dnf install ./copy_launcher-1.1.0-1.x86_64.rpm`
+
+Dépendance : GTK4 (`libgtk-4` sur Solus, `libgtk-4-1` sur Debian, `gtk4` sur Fedora).
+
+## Utilisation
+
+```sh
+copy_launcher                  # interface GTK
+copy_launcher <jeu.exe>        # lance directement un jeu avec son préfixe dédié
+copy_launcher --check-deps     # vérifie les dépendances (distribution détectée)
+copy_launcher --scan           # liste les jeux trouvés dans Steam/Heroic/Faugus
+copy_launcher --install-deps   # installe les dépendances manquantes
+copy_launcher --help
+```
+
+## Compilation et paquets
+
+Dépendances de compilation : Rust (cargo), GTK4 de développement (sur Solus :
+`sudo eopkg install libgtk-4-devel`).
+
+```sh
+cargo build --release
+python3 build_pkg.py           # construit dist/*.deb, dist/*.eopkg et dist/*.rpm
+```
+
+`build_pkg.py` n'a besoin que de Python 3 (le `.deb` est écrit en Python pur,
+sans `dpkg-deb` ; le `.rpm` sans `rpmbuild`). Le binaire doit être compilé avant.
+
+## Licence
+
+GPL-3.0-or-later (voir `LICENSE`).

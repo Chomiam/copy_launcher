@@ -1,0 +1,536 @@
+// ============================================================================
+// wemod.rs — WeMod (trainer / mod manager Windows) : installation et lancement
+//   avec un jeu, dans son préfixe Proton (même préfixe que le jeu).
+//   Données : <racine du programme>/wemod/{wemod_bin/, login/}
+// ============================================================================
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use anyhow::{Context, Result};
+
+/// Racine des données WeMod : <programme>/wemod/
+pub fn wemod_root(root: &crate::config::AppRoot) -> PathBuf {
+    root.0.join("wemod")
+}
+
+pub fn wemod_bin(root: &crate::config::AppRoot) -> PathBuf {
+    wemod_root(root).join("wemod_bin")
+}
+
+pub fn wemod_exe(root: &crate::config::AppRoot) -> PathBuf {
+    wemod_bin(root).join("WeMod.exe")
+}
+
+/// WeMod est-il installé dans la racine du programme ?
+pub fn is_installed(root: &crate::config::AppRoot) -> bool {
+    wemod_exe(root).is_file() || wemod_bin(root).join("Wand.exe").is_file()
+}
+
+/// Désinstalle WeMod : supprime l'application (wemod_bin) et les données de
+/// connexion (login), et retire les liens symboliques WeMod des préfixes de jeux.
+/// Le cache de l'installateur .NET (ndp48) est conservé pour une réinstallation rapide.
+pub fn uninstall(root: &crate::config::AppRoot) -> Result<()> {
+    // ferme d'abord les processus WeMod encore ouverts dans les préfixes de jeux
+    let prefixes = root.0.join("prefixes");
+    if let Ok(rd) = std::fs::read_dir(&prefixes) {
+        for e in rd.flatten() {
+            crate::prefix::stop_in_prefix(&e.path(), Some("wemod_bin"));
+        }
+    }
+    let dir = wemod_root(root);
+    let bin = dir.join("wemod_bin");
+    if bin.exists() {
+        std::fs::remove_dir_all(&bin)
+            .with_context(|| format!("suppression de {}", bin.display()))?;
+    }
+    let login = dir.join("login");
+    if login.exists() {
+        std::fs::remove_dir_all(&login)
+            .with_context(|| format!("suppression de {}", login.display()))?;
+    }
+    for name in ["WeMod.nupkg", "wemod.bat"] {
+        let _ = std::fs::remove_file(dir.join(name));
+    }
+    // retire les liens « Roaming/WeMod » créés dans les préfixes
+    let prefixes = root.0.join("prefixes");
+    if let Ok(rd) = std::fs::read_dir(&prefixes) {
+        for e in rd.flatten() {
+            let pfx = e.path().join("compatdata/pfx");
+            let users = pfx.join("drive_c/users");
+            if let Ok(users) = std::fs::read_dir(users) {
+                for u in users.flatten() {
+                    let link = u.path().join("AppData/Roaming/WeMod");
+                    let is_link = std::fs::symlink_metadata(&link)
+                        .map(|m| m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    if is_link {
+                        let _ = std::fs::remove_file(&link);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Installe WeMod dans <programme>/wemod/wemod_bin.
+/// 1) copie d'une installation locale existante (~/wemod-launcher/wemod_data/
+///    wemod_bin) : WeMod 11.x, la dernière version qui fonctionne sous
+///    Wine/Proton (WeMod/Wand 12.x a des contrôles d'intégrité incompatibles) ;
+/// 2) sinon télécharge la dernière release officielle (API RELEASES wemod.com).
+pub fn install(root: &crate::config::AppRoot) -> Result<PathBuf> {
+    let dir = wemod_root(root);
+    let bin = wemod_bin(root);
+    std::fs::create_dir_all(&dir).context("création du dossier wemod/")?;
+
+    // 1) installation locale existante (wemod-launcher) — WeMod 11.x fonctionnel
+    if let Ok(home) = std::env::var("HOME") {
+        let base = PathBuf::from(&home).join("wemod-launcher/wemod_data");
+        let src = base.join("wemod_bin");
+        if src.join("WeMod.exe").is_file() {
+            if !bin.join("WeMod.exe").is_file() {
+                copy_dir(&src, &bin).context("copie de WeMod depuis ~/wemod-launcher")?;
+            }
+            // login WeMod centralisé (AppData/Roaming/WeMod)
+            let src_login = base.join("wemod_login");
+            if src_login.is_dir() {
+                let _ = copy_dir(&src_login, &wemod_root(root).join("login"));
+            }
+            ensure_dwritecore(&bin);
+            return Ok(pick_exe(root));
+        }
+    }
+
+    // 2) téléchargement de la dernière release (Wand/WeMod 12.x)
+    download_latest(&dir)?;
+    ensure_dwritecore(&bin);
+    Ok(pick_exe(root))
+}
+
+/// Exécutable réel de WeMod : Wand.exe (12.x) s'il existe, sinon WeMod.exe.
+pub fn pick_exe(root: &crate::config::AppRoot) -> PathBuf {
+    let wand = wemod_bin(root).join("Wand.exe");
+    if wand.is_file() {
+        wand
+    } else {
+        wemod_exe(root)
+    }
+}
+
+/// Lance WeMod puis le jeu dans le préfixe Proton du jeu (même Proton forcé
+/// que le jeu s'il y en a un). Retourne (pid du jeu, pid de WeMod).
+/// Même principe que le wemod.bat de wemod-launcher : WeMod démarre d'abord,
+/// le jeu ensuite, et WeMod est fermé quand le jeu se termine.
+pub fn launch_with_game(
+    root: &crate::config::AppRoot,
+    game: &crate::config::Game,
+    proton_choice: Option<&Path>,
+) -> Result<(u32, u32)> {
+    if !is_installed(root) {
+        anyhow::bail!(
+            "WeMod n'est pas installé — clique sur le bouton « WeMod » en haut de la fenêtre pour l'installer"
+        );
+    }
+    let prefix_dir = root.game_prefix(&game.exe);
+    std::fs::create_dir_all(&prefix_dir).context("création du dossier du préfixe")?;
+    let _ = ensure_login_link(root, &prefix_dir);
+    ensure_prefix_deps(root, game, &prefix_dir, proton_choice)?;
+
+    // 1) WeMod dans le préfixe du jeu (même WINEPREFIX que le jeu)
+    let wexe = pick_exe(root);
+    let wpid = crate::prefix::run_prefixed(&prefix_dir, &wexe, proton_choice)
+        .context("lancement de WeMod")?;
+    // laisser WeMod démarrer (Electron) avant de lancer le jeu
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    // 2) le jeu, dans le même préfixe
+    let gpid = crate::prefix::run_prefixed(&prefix_dir, &game.exe, proton_choice)
+        .with_context(|| format!("lancement de « {} »", game.name))?;
+    // 3) quand le jeu se ferme, fermer WeMod (comportement du .bat d'origine).
+    //    On ne surveille PAS le pid du wrapper proton (il rend la main dès que
+    //    le jeu est lancé) mais la présence du processus du jeu dans le préfixe.
+    let pfx_watch = prefix_dir.clone();
+    let exe_watch = game.exe.clone();
+    std::thread::spawn(move || {
+        let mut appeared = false;
+        for _ in 0..60 {
+            if crate::prefix::game_process_running(&pfx_watch, &exe_watch) {
+                appeared = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+        }
+        if appeared {
+            while crate::prefix::game_process_running(&pfx_watch, &exe_watch) {
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+            }
+        }
+        // Ne tue que WeMod (dans CE préfixe) : le jeu peut déjà avoir été arrêté
+        // par le bouton « Arrêter » (qui passe par wineserver -k).
+        crate::prefix::stop_in_prefix(&pfx_watch, Some("wemod_bin"));
+        crate::prefix::stop(wpid);
+    });
+    Ok((gpid, wpid))
+}
+
+/// Le préfixe du jeu doit avoir .NET Framework 4.x pour que WeMod démarre :
+/// sans lui WeMod affiche « Vous devez installer la bonne version du
+/// framework .NET ». On installe le .NET 4.8 hors-ligne officiel
+/// (ndp48-x86-x64-allos-enu.exe) directement avec le wine du Proton — le
+/// « winetricks dotnet48 » échoue sur les préfixes créés par Proton
+/// (FDICopy failed / status 67). Une seule fois par préfixe (fichier témoin).
+/// On vérifie ensuite aussi les clés .NET et les mscoree.dll natifs : le seul
+/// ndp48 peut laisser un préfixe sans InstallRoot / mscoree natif, et
+/// WeModAuxiliaryService.exe refuse alors de démarrer.
+fn ensure_prefix_deps(
+    root: &crate::config::AppRoot,
+    game: &crate::config::Game,
+    prefix_dir: &Path,
+    proton_choice: Option<&Path>,
+) -> Result<()> {
+    let pfx = prefix_dir.join("compatdata/pfx");
+    let proton = proton_choice
+        .map(|p| p.to_path_buf())
+        .or_else(crate::prefix::find_proton)
+        .context("aucun Proton trouvé pour installer .NET (WeMod)")?;
+    let bindir = proton
+        .parent()
+        .map(|d| d.join("files/bin"))
+        .context("chemin Proton inattendu")?;
+    let wine = bindir.join("wine");
+
+    let dotnet_marker = pfx.join(".wemod_installer").is_file()
+        || pfx.join(".copy_launcher_wemod_deps").is_file();
+    let dotnet_files = pfx.join("drive_c/windows/Microsoft.NET/Framework/v4.0.30319/mscorlib.dll").is_file()
+        || pfx.join("drive_c/windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll").is_file();
+    if !(dotnet_marker && dotnet_files) {
+        // .NET 4.8 hors-ligne (téléchargé une fois, mis en cache dans wemod/)
+        let ndp = wemod_root(root).join("ndp48-x86-x64-allos-enu.exe");
+        if !ndp.is_file() {
+            std::fs::create_dir_all(wemod_root(root))?;
+            curl_to(
+                "https://download.visualstudio.microsoft.com/download/pr/7afca223-55d2-470a-8edc-6a1739ae3252/abd170b4b0ec15ad0222a809b761a036/ndp48-x86-x64-allos-enu.exe",
+                &ndp,
+            )
+            .context("téléchargement de .NET 4.8")?;
+        }
+        let step = |args: &[&str]| -> Result<std::process::ExitStatus> {
+            Command::new(&wine)
+                .args(args)
+                .env("WINEPREFIX", &pfx)
+                .status()
+                .with_context(|| format!("lancement de wine {:?}", args))
+        };
+        // passer en Windows 7 le temps de l'installation (comme wemod-launcher)
+        let _ = step(&["winecfg", "-v", "win7"]);
+        let ndp_s = ndp.to_string_lossy().into_owned();
+        let st = step(&[&ndp_s, "/q", "/norestart"])?;
+        let code = st.code().unwrap_or(-1);
+        // remettre Windows 10 (les jeux modernes en ont besoin)
+        let _ = step(&["winecfg", "-v", "win10"]);
+        if code != 0 && code != 194 && code != 3010 {
+            anyhow::bail!("installation de .NET 4.8 échouée (code {})", code);
+        }
+        let _ = std::fs::write(pfx.join(".copy_launcher_wemod_deps"), "ndp48\n");
+    }
+
+    // Réparation idempotente des prérequis .NET (clés + mscoree natif) :
+    // utile aussi pour les préfixes créés avant ce correctif.
+    ensure_netfx_registry(&wine, &pfx)?;
+    ensure_mscoree(&pfx, root, game)?;
+    Ok(())
+}
+
+/// Force les clés de registre .NET Framework utilisées par mscoree.dll
+/// (InstallRoot dans les deux vues 64/32 bits) et l'override natif mscoree.
+fn ensure_netfx_registry(wine: &Path, pfx: &Path) -> Result<()> {
+    let reg = |args: &[&str]| {
+        let _ = Command::new(wine)
+            .args(args)
+            .env("WINEPREFIX", pfx)
+            .status();
+    };
+    reg(&[
+        "reg", "add", r"HKLM\Software\Microsoft\.NETFramework",
+        "/v", "InstallRoot", "/t", "REG_SZ",
+        "/d", r"C:\windows\Microsoft.NET\Framework64\", "/f",
+    ]);
+    reg(&[
+        "reg", "add", r"HKLM\Software\Wow6432Node\Microsoft\.NETFramework",
+        "/v", "InstallRoot", "/t", "REG_SZ",
+        "/d", r"C:\windows\Microsoft.NET\Framework\", "/f",
+    ]);
+    reg(&[
+        "reg", "add", r"HKCU\Software\Wine\DllOverrides",
+        "/v", "*mscoree", "/t", "REG_SZ", "/d", "native", "/f",
+    ]);
+    Ok(())
+}
+
+/// Vrai si le fichier est le mscoree.dll natif du .NET Framework (et non le
+/// builtin Wine, qui ne sait pas charger .NET 4.x).
+fn is_native_mscoree(p: &Path) -> bool {
+    let md = match std::fs::symlink_metadata(p) {
+        Ok(m) => m,
+        Err(_) => return false,
+    };
+    if md.file_type().is_symlink() || md.len() < 200_000 {
+        return false;
+    }
+    use std::io::Read;
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = std::fs::File::open(p)
+        .and_then(|mut f| f.read(&mut buf))
+        .unwrap_or(0);
+    !buf[..n].windows(16).any(|w| w == b"Wine builtin DLL")
+}
+
+/// Préfixes pouvant fournir un mscoree.dll natif valide : préfixe Steam du jeu,
+/// préfixes du lanceur, bibliothèques Steam (libraryfolders.vdf).
+fn mscoree_sources(root: &crate::config::AppRoot, game: &crate::config::Game) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p.is_dir() && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    if let Some(p) = crate::sync::resolve_steam_prefix(&game.exe) {
+        push(p);
+    }
+    if let Ok(rd) = std::fs::read_dir(root.0.join("prefixes")) {
+        for e in rd.flatten() {
+            push(e.path().join("compatdata/pfx"));
+        }
+    }
+    let Ok(home) = std::env::var("HOME") else { return out };
+    let home = PathBuf::from(home);
+    let mut libraries: Vec<PathBuf> = vec![
+        home.join(".local/share/Steam"),
+        home.join(".steam/steam"),
+        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
+    ];
+    for vdf in [
+        home.join(".local/share/Steam/steamapps/libraryfolders.vdf"),
+        home.join(".steam/steam/steamapps/libraryfolders.vdf"),
+        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/libraryfolders.vdf"),
+    ] {
+        if let Ok(txt) = std::fs::read_to_string(&vdf) {
+            for line in txt.lines() {
+                let l = line.trim();
+                if let Some(rest) = l.strip_prefix("\"path\"") {
+                    if let Some(a) = rest.find('"') {
+                        if let Some(b) = rest[a + 1..].find('"') {
+                            libraries.push(PathBuf::from(&rest[a + 1..a + 1 + b]));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for lib in libraries {
+        if let Ok(rd) = std::fs::read_dir(lib.join("steamapps/compatdata")) {
+            for e in rd.flatten() {
+                push(e.path().join("pfx"));
+            }
+        }
+    }
+    out
+}
+
+/// Copie les mscoree.dll natifs (x64 + x86) depuis un préfixe sain vers le
+/// préfixe du jeu si nécessaire.
+fn ensure_mscoree(
+    pfx: &Path,
+    root: &crate::config::AppRoot,
+    game: &crate::config::Game,
+) -> Result<()> {
+    let targets = [
+        (pfx.join("drive_c/windows/system32/mscoree.dll"), "system32"),
+        (pfx.join("drive_c/windows/syswow64/mscoree.dll"), "syswow64"),
+    ];
+    if targets.iter().all(|(p, _)| is_native_mscoree(p)) {
+        return Ok(());
+    }
+    let sources = mscoree_sources(root, game);
+    for (target, sub) in &targets {
+        if is_native_mscoree(target) {
+            continue;
+        }
+        for src_pfx in &sources {
+            let src = src_pfx.join("drive_c/windows").join(sub).join("mscoree.dll");
+            if is_native_mscoree(&src) {
+                if std::fs::symlink_metadata(target).is_ok() {
+                    let _ = std::fs::remove_file(target);
+                }
+                if let Some(parent) = target.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
+                if std::fs::copy(&src, target).is_ok() {
+                    break;
+                }
+            }
+        }
+        if !is_native_mscoree(target) {
+            anyhow::bail!(
+                "prérequis .NET de WeMod incomplet : mscoree.dll natif absent dans {} (préfixe {})",
+                target.display(),
+                pfx.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Symlink du dossier de login WeMod vers un dossier central (comme
+/// wemod-launcher : le login est partagé entre tous les jeux) :
+/// pfx/drive_c/users/<u>/AppData/Roaming/WeMod -> <programme>/wemod/login
+fn ensure_login_link(root: &crate::config::AppRoot, prefix_dir: &Path) -> Result<()> {
+    let users = prefix_dir.join("compatdata/pfx/drive_c/users");
+    let central = wemod_root(root).join("login");
+    std::fs::create_dir_all(&central)?;
+    let Ok(rd) = std::fs::read_dir(&users) else {
+        return Ok(());
+    };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.eq_ignore_ascii_case("Public") {
+            continue;
+        }
+        let roaming = e.path().join("AppData/Roaming");
+        if !roaming.is_dir() {
+            continue;
+        }
+        let link = roaming.join("WeMod");
+        let is_link = std::fs::symlink_metadata(&link)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        if is_link {
+            let ok = std::fs::read_link(&link)
+                .map(|t| t == central)
+                .unwrap_or(false);
+            if ok {
+                continue;
+            }
+            let _ = std::fs::remove_file(&link);
+        } else if link.exists() {
+            // dossier réel (créé par WeMod avant le lien) : on n'y touche pas
+            continue;
+        }
+        let _ = std::os::unix::fs::symlink(&central, &link);
+    }
+    Ok(())
+}
+
+fn curl_text(url: &str) -> Result<String> {
+    let out = Command::new("curl")
+        .args(["-sL", "--fail", "--max-time", "60", url])
+        .output()
+        .context("curl (métadonnées WeMod)")?;
+    if !out.status.success() {
+        anyhow::bail!("curl a échoué sur {}", url);
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+fn curl_to(url: &str, dest: &Path) -> Result<()> {
+    let out = Command::new("curl")
+        .args(["-sL", "--fail", "--max-time", "900", "-o"])
+        .arg(dest)
+        .arg(url)
+        .output()
+        .context("curl (téléchargement WeMod)")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "curl a échoué sur {} : {}",
+            url,
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(())
+}
+
+/// Télécharge la dernière release officielle (fichier RELEASES : "<sha1> <url> <taille>")
+/// et extrait lib/netXX/* vers wemod_bin/ (même logique que le paquet scoop).
+fn download_latest(dir: &Path) -> Result<()> {
+    let rel = curl_text("https://api.wemod.com/client/channels/stable/RELEASES")?;
+    let url = rel
+        .lines()
+        .flat_map(|l| l.split_whitespace())
+        .find(|t| t.starts_with("http"))
+        .context("URL de téléchargement WeMod introuvable (RELEASES)")?
+        .to_string();
+    let nupkg = dir.join("WeMod.nupkg");
+    curl_to(&url, &nupkg)?;
+    let tmp = dir.join(".extract");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let st = Command::new("unzip")
+        .args(["-q", "-o"])
+        .arg(&nupkg)
+        .arg("lib/*")
+        .arg("-d")
+        .arg(&tmp)
+        .status()
+        .context("unzip (WeMod)")?;
+    if !st.success() {
+        anyhow::bail!("unzip a échoué sur {}", nupkg.display());
+    }
+    let lib = tmp.join("lib");
+    let sub = std::fs::read_dir(&lib)?
+        .flatten()
+        .map(|e| e.path())
+        .find(|p| p.is_dir())
+        .context("structure inattendue du paquet WeMod (lib/)")?;
+    let bin = dir.join("wemod_bin");
+    let _ = std::fs::remove_dir_all(&bin);
+    std::fs::rename(&sub, &bin).context("déplacement de wemod_bin")?;
+    let _ = std::fs::remove_dir_all(&tmp);
+    let _ = std::fs::remove_file(&nupkg);
+    Ok(())
+}
+
+/// DWriteCore.dll (redistribuable Microsoft) placé à côté de WeMod.exe :
+/// le dwrite.dll de Wine plante (EXCEPTION_ACCESS_VIOLATION) et casse le
+/// rendu Chromium de WeMod (panneaux vides).
+const DWRITECORE_URL: &str =
+    "https://api.nuget.org/v3-flatcontainer/microsoft.windowsappsdk.dwrite/2.1.0/microsoft.windowsappsdk.dwrite.2.1.0.nupkg";
+const DWRITECORE_MEMBER: &str = "runtimes-framework/win-x64/native/DWriteCore.dll";
+
+fn ensure_dwritecore(bin: &Path) {
+    let target = bin.join("DWriteCore.dll");
+    if target.is_file() {
+        return;
+    }
+    let tmp = std::env::temp_dir().join("copy_launcher_dwritecore.nupkg");
+    if curl_to(DWRITECORE_URL, &tmp).is_err() {
+        return;
+    }
+    if let Ok(out) = Command::new("unzip")
+        .arg("-p")
+        .arg(&tmp)
+        .arg(DWRITECORE_MEMBER)
+        .output()
+    {
+        if out.status.success() && !out.stdout.is_empty() {
+            let _ = std::fs::write(&target, &out.stdout);
+        }
+    }
+    let _ = std::fs::remove_file(&tmp);
+}
+
+/// Copie récursive (remplace les fichiers existants).
+fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for e in std::fs::read_dir(src)
+        .with_context(|| format!("lecture de {}", src.display()))?
+        .flatten()
+    {
+        let from = e.path();
+        let to = dst.join(e.file_name());
+        if from.is_dir() {
+            copy_dir(&from, &to)?;
+        } else if std::fs::copy(&from, &to).is_err() {
+            // fichier illisible : on continue la copie
+        }
+    }
+    Ok(())
+}

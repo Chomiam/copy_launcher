@@ -1,0 +1,346 @@
+// ============================================================================
+// config.rs — chemin du programme, persistance des jeux (JSON)
+// ============================================================================
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const VERSION: &str = "1.1.0";
+
+/// Dossier de données par défaut : dossier caché du dossier personnel.
+pub const DEFAULT_DIR_NAME: &str = ".copy_launcher";
+
+/// Racine du programme : où vivent les préfixes, trainers, wemod et games.json.
+#[derive(Debug, Clone)]
+pub struct AppRoot(pub PathBuf);
+
+impl AppRoot {
+    pub fn prefixes(&self) -> PathBuf { self.0.join("prefixes") }
+    pub fn games_file(&self) -> PathBuf { self.0.join("games.json") }
+    /// préfixe d'un jeu donné (sous-dossier nommé d'après le nom du fichier exe)
+    pub fn game_prefix(&self, exe: &Path) -> PathBuf {
+        let name = slug(&exe.file_stem().unwrap_or_default().to_string_lossy());
+        self.prefixes().join(name)
+    }
+    pub fn ensure_dirs(&self) -> Result<()> {
+        std::fs::create_dir_all(self.0.join("prefixes"))
+            .context("création du dossier prefixes/")?;
+        std::fs::create_dir_all(self.0.join("trainers"))
+            .context("création du dossier trainers/")?;
+        Ok(())
+    }
+}
+
+/// Slug lisible pour un nom de jeu (sans accents, sans espaces)
+fn slug(s: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else if ch.is_whitespace() {
+            out.push('-');
+        }
+    }
+    // normalisation tirets multiples
+    while out.contains("--") { out = out.replace("--", "-"); }
+    out.trim_matches('-').to_string()
+}
+
+// ----------------------------------------------------------------------------
+// Préférences : dossier de données choisi par l'utilisateur (fenêtre « Données »)
+// ----------------------------------------------------------------------------
+// Stocké HORS de la racine de données, sinon il se déplacerait avec elle :
+//   $XDG_CONFIG_HOME/copy_launcher/config.json (défaut ~/.config/copy_launcher)
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Settings {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    data_root: Option<PathBuf>,
+}
+
+fn settings_path() -> Option<PathBuf> {
+    let base = std::env::var("XDG_CONFIG_HOME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("copy_launcher").join("config.json"))
+}
+
+/// Chemin du fichier de préférences (affiché par `--data-root`).
+pub fn settings_file() -> Option<PathBuf> { settings_path() }
+
+fn load_settings() -> Settings {
+    let Some(p) = settings_path() else { return Settings::default() };
+    let Ok(raw) = std::fs::read_to_string(&p) else { return Settings::default() };
+    serde_json::from_str::<Settings>(&raw).unwrap_or_default()
+}
+
+fn save_settings(s: &Settings) -> Result<()> {
+    let p = settings_path().context("fichier de préférences introuvable (HOME non défini ?)")?;
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("création de {}", parent.display()))?;
+    }
+    let raw = serde_json::to_string_pretty(s).context("sérialisation des préférences")?;
+    std::fs::write(&p, raw).with_context(|| format!("écriture de {}", p.display()))?;
+    Ok(())
+}
+
+/// Oublie le dossier choisi : au prochain lancement, détection auto
+/// (~/.copy_launcher ou dossier portable).
+pub fn clear_preference() -> Result<()> {
+    if let Some(p) = settings_path() {
+        if p.exists() {
+            std::fs::remove_file(&p)
+                .with_context(|| format!("suppression de {}", p.display()))?;
+        }
+    }
+    Ok(())
+}
+
+impl AppRoot {
+    /// Détection, par ordre de priorité :
+    /// 1. variable COPY_LAUNCHER_HOME ;
+    /// 2. dossier choisi dans l'interface (« 📁 Données »), persisté dans
+    ///    ~/.config/copy_launcher/config.json ;
+    /// 3. dossier de l'exe ou son parent s'ils contiennent games.json/prefixes
+    ///    (distribution portable copy_launcher-dist/ avec bin/ à côté) ;
+    /// 4. ~/.copy_launcher (dossier caché du dossier personnel) — ou l'ancien
+    ///    emplacement ~/.local/share/copy_launcher s'il contient déjà des données.
+    pub fn detect() -> Result<AppRoot> {
+        if let Some(dir) = std::env::var("COPY_LAUNCHER_HOME")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+        {
+            return Ok(AppRoot(dir));
+        }
+        if let Some(dir) = load_settings().data_root {
+            return Ok(AppRoot(dir));
+        }
+        // à partir de l'emplacement de l'exe : dossier de l'exe ET son parent
+        // (le dossier distribué copy_launcher-dist/ contient games.json et
+        // prefixes/ à côté du sous-dossier bin/ où vit le binaire).
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(pdir) = exe.parent() {
+                for cand in [pdir.to_path_buf(), pdir.parent().map(|p| p.to_path_buf()).unwrap_or_default()] {
+                    if !cand.as_os_str().is_empty()
+                        && (cand.join("games.json").exists() || cand.join("prefixes").exists())
+                    {
+                        return Ok(AppRoot(cand));
+                    }
+                }
+            }
+        }
+        // fallback : dossier caché du dossier personnel (~/.copy_launcher)
+        let home = std::env::var("HOME").context("HOME non défini")?;
+        let default_dir = PathBuf::from(&home).join(DEFAULT_DIR_NAME);
+        if !default_dir.exists() {
+            // reprise de l'ancien emplacement par défaut s'il contient des données
+            let legacy = PathBuf::from(&home).join(".local/share/copy_launcher");
+            let has_data = legacy.join("games.json").is_file()
+                || std::fs::read_dir(legacy.join("prefixes"))
+                    .map(|mut d| d.next().is_some())
+                    .unwrap_or(false);
+            if has_data {
+                return Ok(AppRoot(legacy));
+            }
+        }
+        Ok(AppRoot(default_dir))
+    }
+
+    /// Change le dossier de données : enregistre le choix (persistant, effet au
+    /// prochain lancement) et, si `move_data`, déplace tout le contenu de
+    /// l'ancien dossier (games.json, prefixes/, trainers/, wemod/, bin/,
+    /// LISEZMO.txt…) vers le nouveau. Retourne les noms des éléments déplacés.
+    pub fn relocate(&self, new_root: &Path, move_data: bool) -> Result<Vec<String>> {
+        let old = &self.0;
+        let new_abs = if new_root.is_absolute() {
+            new_root.to_path_buf()
+        } else {
+            std::env::current_dir()?.join(new_root)
+        };
+        // comparaison sur les chemins canoniques quand ils existent
+        let old_c = old.canonicalize().unwrap_or_else(|_| old.clone());
+        let new_c = new_abs.canonicalize().unwrap_or_else(|_| new_abs.clone());
+        if old_c == new_c {
+            anyhow::bail!("C'est déjà le dossier de données actuel.");
+        }
+        if new_c.starts_with(&old_c) || old_c.starts_with(&new_c) {
+            anyhow::bail!("Le nouveau dossier doit être en dehors du dossier de données actuel.");
+        }
+        let mut moved = Vec::new();
+        if move_data && old.exists() {
+            let entries: Vec<_> = std::fs::read_dir(old)
+                .context("lecture du dossier de données")?
+                .collect::<std::io::Result<Vec<_>>>()?;
+            // conflits vérifiés avant de déplacer quoi que ce soit
+            for e in &entries {
+                let dst = new_abs.join(e.file_name());
+                if dst.symlink_metadata().is_ok() {
+                    anyhow::bail!(
+                        "« {} » existe déjà dans {} — choisis un dossier vide.",
+                        e.file_name().to_string_lossy(),
+                        new_abs.display()
+                    );
+                }
+            }
+            std::fs::create_dir_all(&new_abs)
+                .with_context(|| format!("création de {}", new_abs.display()))?;
+            for e in entries {
+                let src = e.path();
+                let dst = new_abs.join(e.file_name());
+                move_entry(&src, &dst)
+                    .with_context(|| format!("déplacement de {}", src.display()))?;
+                moved.push(e.file_name().to_string_lossy().into_owned());
+            }
+        } else {
+            std::fs::create_dir_all(&new_abs)
+                .with_context(|| format!("création de {}", new_abs.display()))?;
+        }
+        let nr = AppRoot(new_abs);
+        nr.ensure_dirs()?;
+        let mut s = load_settings();
+        s.data_root = Some(nr.0.clone());
+        save_settings(&s)?;
+        Ok(moved)
+    }
+}
+
+/// Déplace un fichier/dossier : rename direct si même système de fichiers,
+/// sinon copie récursive (liens symboliques recréés tels quels) puis
+/// suppression de la source.
+fn move_entry(src: &Path, dst: &Path) -> Result<()> {
+    match std::fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) if e.raw_os_error() == Some(18) /* EXDEV (Linux) */ => {
+            copy_tree(src, dst)?;
+            remove_tree(src)?;
+            Ok(())
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Copie récursive en préservant les liens symboliques (les préfixes Wine en
+/// contiennent : dosdevices, liens WeMod login…).
+fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
+    let md = std::fs::symlink_metadata(src)?;
+    let ft = md.file_type();
+    if ft.is_symlink() {
+        let target = std::fs::read_link(src)?;
+        std::os::unix::fs::symlink(&target, dst)
+            .with_context(|| format!("recréation du lien {}", dst.display()))?;
+    } else if ft.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            copy_tree(&e.path(), &dst.join(e.file_name()))?;
+        }
+    } else {
+        std::fs::copy(src, dst).with_context(|| format!("copie de {}", src.display()))?;
+    }
+    Ok(())
+}
+
+fn remove_tree(p: &Path) -> Result<()> {
+    let ft = std::fs::symlink_metadata(p)?.file_type();
+    if ft.is_dir() {
+        std::fs::remove_dir_all(p)?;
+    } else {
+        std::fs::remove_file(p)?;
+    }
+    Ok(())
+}
+
+// ============================================================================
+// Jeux persistés
+// ============================================================================
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Game {
+    pub name: String,
+    pub exe: PathBuf,
+    /// Proton forcé pour ce jeu (chemin complet) ; None = détection auto.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proton: Option<String>,
+    /// Synchronise les sauvegardes avec le préfixe Steam du jeu (pull au
+    /// lancement, push à la fermeture). Désactivé par défaut.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sync_steam: bool,
+    /// Dossiers de sauvegarde synchronisés (chemins relatifs au préfixe, ex.
+    /// « drive_c/users/steamuser/AppData/Local/Greylock/Saved/SaveGames »).
+    /// Vide = détection automatique au lancement.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub save_paths: Vec<String>,
+}
+
+fn is_false(b: &bool) -> bool { !b }
+
+impl Game {
+    /// Jeu avec un nom d'affichage explicite (ex. nom trouvé dans
+    /// Steam/Heroic/Faugus) plutôt que le nom du binaire.
+    pub fn with_name(name: impl Into<String>, exe: impl AsRef<Path>) -> Self {
+        Game { name: name.into(), exe: exe.as_ref().to_path_buf(), proton: None, sync_steam: false, save_paths: Vec::new() }
+    }
+
+    pub fn new(exe: impl AsRef<Path>) -> Self {
+        let exe = exe.as_ref().to_path_buf();
+        let name = exe.file_stem().unwrap_or_default().to_string_lossy().to_string();
+        Game { name, exe, proton: None, sync_steam: false, save_paths: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GameList {
+    #[serde(default)] // tolère un fichier vide `{}` ou sans la clé « games »
+    pub games: Vec<Game>,
+}
+
+impl GameList {
+    /// charge games.json (silence si absent) et dédoublonne
+    pub fn load(root: &AppRoot) -> Result<GameList> {
+        let f = root.games_file();
+        if !f.exists() {
+            return Ok(GameList::default());
+        }
+        let raw = std::fs::read_to_string(&f).context("lecture de games.json")?;
+        let parsed = serde_json::from_str::<GameList>(&raw)
+            .context("parsing de games.json (JSON invalide ?)")?;
+        Ok(parsed)
+    }
+
+    pub fn save(&self, root: &AppRoot) -> Result<()> {
+        let raw = serde_json::to_string_pretty(self).context("sérialisation games.json")?;
+        std::fs::write(root.games_file(), raw)
+            .context("écriture de games.json")?;
+        Ok(())
+    }
+
+    /// ajoute un jeu s'il n'existe pas déjà (compare chemin exe)
+    pub fn ensure_game(&mut self, exe: &Path) -> Result<usize> {
+        if let Some(pos) = self.games.iter().position(|g| g.exe == *exe) {
+            return Ok(pos);
+        }
+        let game = Game::new(exe);
+        self.games.push(game);
+        Ok(self.games.len() - 1)
+    }
+
+    pub fn remove(&mut self, idx: usize) -> Option<Game> {
+        if idx < self.games.len() { Some(self.games.remove(idx)) } else { None }
+    }
+
+    /// chemin canonique (résout les chemins absolus relatives)
+    #[allow(dead_code)]
+    fn same_path(a: &Path, b: &Path) -> bool {
+        a.canonicalize().ok().is_some_and(|c| c == b.canonicalize().unwrap_or(b.to_path_buf()))
+    }
+
+    /// petit helper de compat : upsert persiste via la racine fournie
+    pub fn upsert(&mut self, exe: &Path, root: &AppRoot) -> Result<()> {
+        self.ensure_game(exe)?;
+        self.save(root)
+    }
+}

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Copy Launcher
+Comment=Lanceur de jeux Windows (Proton/Wine) avec préfixes indépendants par jeu
+Exec=copy_launcher
+Icon=copy_launcher
+Terminal=false
+Categories=Game;Utility;
+StartupNotify=true

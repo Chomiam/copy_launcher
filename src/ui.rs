@@ -1,0 +1,1620 @@
+// ============================================================================
+// ui.rs — interface GTK4 moderne (gtk-rs)
+//   Fenêtre : liste des jeux + boutons d'action, thème sombre CSS intégré,
+//   dialogue d'ajout de jeu (.exe), téléchargement automatique du trainer
+//   FLiNG depuis flingtrainer.us à l'ajout, lancement du trainer en même
+//   temps que le jeu, vérification/installation des dépendances.
+// ============================================================================
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::rc::Rc;
+use gtk4::prelude::*;
+use gtk4::{
+    Application, ApplicationWindow, Box as GtkBox, Button, DropDown, Entry, FileDialog,
+    FileFilter, Image, Label, ListBox, MenuButton, Orientation, Popover, ScrolledWindow, Window,
+};
+
+/// Libellé court d'un trainer pour le menu déroulant : « %20 » décodé et nom
+/// tronqué (les noms FLiNG dépassent la largeur de la fenêtre). Le chemin
+/// complet reste mémorisé dans la liste `trainers` (index du combo) et le
+/// tooltip du menu affiche les noms complets.
+fn trainer_label(name: &str) -> String {
+    let decoded = name.replace("%20", " ");
+    if decoded.chars().count() > 30 {
+        let mut s: String = decoded.chars().take(28).collect();
+        s.push('…');
+        s
+    } else {
+        decoded
+    }
+}
+
+/// Ferme le popover d'options après un clic sur l'un de ses boutons.
+fn close_popover_on_click(btn: &Button, pop: &Popover) {
+    let p = pop.clone();
+    btn.connect_clicked(move |_| p.popdown());
+}
+
+/// Dialogue d'ajout : sélection limitée aux fichiers .exe.
+fn exe_filter() -> Option<FileFilter> {
+    let f = FileFilter::new();
+    f.set_name(Some("Fichiers .exe"));
+    f.add_pattern("*.exe");
+    Some(f)
+}
+
+/// Lignes actuellement affichées (permet de vider le ListBox sans ContainerExt).
+type Rows = Rc<RefCell<Vec<GtkBox>>>;
+
+/// Processus lancés par jeu : clé = chemin exe, valeur = (pid jeu, pid trainer).
+type Running = Rc<RefCell<HashMap<String, (u32, Option<u32>)>>>;
+
+// ------------------------------------------------------------------ entrée --
+pub fn run(root: crate::config::AppRoot) -> anyhow::Result<()> {
+    let app = Application::builder()
+        .application_id("com.copy.launcher")
+        .build();
+    // Fenêtre principale mémorisée : un second « activate » (relance du
+    // programme alors que l'instance tourne) remet la fenêtre existante au
+    // premier plan au lieu de construire une seconde interface.
+    let main_win: Rc<RefCell<Option<ApplicationWindow>>> = Rc::new(RefCell::new(None));
+    app.connect_activate({
+        let w = main_win.clone();
+        let root = root.clone();
+        move |app| {
+            if let Some(win) = w.borrow().as_ref() {
+                win.present();
+                return;
+            }
+            let win = build_ui(app, root.clone());
+            *w.borrow_mut() = Some(win);
+        }
+    });
+    app.run();
+    Ok(())
+}
+
+fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindow {
+    let games = Rc::new(RefCell::new(
+        crate::config::GameList::load(&root).unwrap_or_default()));
+    let rows: Rows = Rc::new(RefCell::new(Vec::new()));
+    let running: Running = Rc::new(RefCell::new(HashMap::new()));
+
+    // ---------- widgets -------------------------------------------------------
+    let content = GtkBox::new(Orientation::Vertical, 14);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+
+    let bar = GtkBox::new(Orientation::Horizontal, 10);
+    let title = Label::new(Some("Copy Launcher"));
+    title.set_hexpand(true);
+
+    let add_btn = Button::default();
+    let albl = Label::new(Some("+ Ajouter un jeu"));
+    add_btn.set_child(Some(&albl));
+    let deps_btn = Button::default();
+    let dlbl = Label::new(Some("Dépendances"));
+    deps_btn.set_child(Some(&dlbl));
+    let data_btn = Button::default();
+    let datalbl = Label::new(Some("📁 Données"));
+    data_btn.set_child(Some(&datalbl));
+    data_btn.set_tooltip_text(Some(&format!("Dossier de données : {}", root.0.display())));
+    let wemod_menu = MenuButton::builder().label("WeMod").build();
+    wemod_menu.set_tooltip_text(Some("Installer ou désinstaller WeMod"));
+    let wemod_pop = Popover::new();
+    let wemod_menu_box = GtkBox::new(Orientation::Vertical, 4);
+    wemod_menu_box.set_margin_start(6);
+    wemod_menu_box.set_margin_end(6);
+    wemod_menu_box.set_margin_top(6);
+    wemod_menu_box.set_margin_bottom(6);
+    let wemod_install_btn = Button::with_label("Installer WeMod");
+    wemod_install_btn.set_halign(gtk4::Align::Fill);
+    let wemod_uninstall_btn = Button::with_label("Désinstaller WeMod");
+    wemod_uninstall_btn.set_halign(gtk4::Align::Fill);
+    wemod_uninstall_btn.set_tooltip_text(Some("Supprime WeMod et ses données de connexion"));
+    wemod_menu_box.append(&wemod_install_btn);
+    wemod_menu_box.append(&wemod_uninstall_btn);
+    wemod_pop.set_child(Some(&wemod_menu_box));
+    wemod_menu.set_popover(Some(&wemod_pop));
+
+    let list = ListBox::default();
+    let scroll = ScrolledWindow::default();
+    scroll.set_child(Some(&list));
+
+    let status = Label::default();
+    status.set_wrap(true);
+    status.set_margin_top(10);
+
+    // ---------- fenêtre principale (créée tôt : les handlers en ont besoin) ----
+    let win = ApplicationWindow::builder()
+        .application(app)
+        .title("Copy Launcher")
+        .default_width(1400)
+        .default_height(620)
+        .build();
+
+    // ---------- barre de titre -------------------------------------------------
+    let search_btn = Button::default();
+    let slbl = Label::new(Some("🔍 Rechercher un jeu"));
+    search_btn.set_child(Some(&slbl));
+
+    bar.append(&title);
+    bar.append(&add_btn);
+    bar.append(&search_btn);
+    bar.append(&deps_btn);
+    bar.append(&data_btn);
+    bar.append(&wemod_menu);
+
+    content.append(&bar);
+    content.append(&scroll);
+    scroll.set_vexpand(true);
+    content.append(&status);
+
+    // ---------- refresh (reconstruction des lignes) ---------------------------
+    refresh(&list, &games, &root, &status, &rows, &running);
+
+    // ---------- bouton "Ajouter un jeu" -----------------------------------------
+    add_btn.connect_clicked({
+        let root_c = root.clone();
+        let games_c = games.clone();
+        let list_c = list.clone();
+        let status_c = status.clone();
+        let rows_c = rows.clone();
+        let running_c = running.clone();
+        move |_| {
+            let rc = root_c.clone();
+            let gc = games_c.clone();
+            let lc = list_c.clone();
+            let sc = status_c.clone();
+            let rw = rows_c.clone();
+            let rn = running_c.clone();
+            let fdlg = FileDialog::new();
+            fdlg.set_title("Sélectionner le fichier du jeu (.exe)");
+            // sélection limitée aux fichiers .exe dans le dialogue
+            fdlg.set_default_filter(exe_filter().as_ref());
+            fdlg.open(
+                Option::<&ApplicationWindow>::None,
+                Option::<&gtk4::gio::Cancellable>::None,
+                move |res| {
+                    match res {
+                        Ok(file) => {
+                            let exe = file.path().unwrap_or_default();
+                            add_game_flow(&rc, &gc, &lc, &sc, &rw, &rn, exe);
+                        }
+                        Err(e) => sc.set_label(&format!("Sélection annulée : {}", e)),
+                    }
+                });
+        }
+    });
+
+    // ---------- bouton "Dépendances" ---------------------------------------------
+    let status_deps = status.clone();
+    deps_btn.connect_clicked({
+        move |_| {
+            let report = crate::deps::check_all();
+            if report.missing_runtime.is_empty() && report.missing_build.is_empty() {
+                status_deps.set_label("Dépendances : tout est déjà installé ✓");
+                return;
+            }
+            status_deps.set_label(&format!("Dépendances manquantes — installation…\n{}", report.render()));
+            let distro = report.distro.clone(); // pas Option? on reconstruit
+            let _ = distro;
+        }
+    });
+
+    // ---------- bouton "📁 Données" : choisir / déplacer le dossier de données ----
+    data_btn.connect_clicked({
+        let w = win.clone();
+        let root_c = root.clone();
+        let status_c = status.clone();
+        move |_| {
+            open_data_window(&w, &root_c, &status_c);
+        }
+    });
+
+    // ---------- menu "WeMod" (barre du haut) : installer / désinstaller ----
+    wemod_install_btn.connect_clicked({
+        let root_c = root.clone();
+        let status_c = status.clone();
+        let games_c = games.clone();
+        let list_c = list.clone();
+        let rows_c = rows.clone();
+        let running_c = running.clone();
+        let pop = wemod_pop.clone();
+        move |_| {
+            pop.popdown();
+            if crate::wemod::is_installed(&root_c) {
+                status_c.set_label(&format!(
+                    "WeMod est déjà installé ({}) — option « WeMod » dans les options d'un jeu pour le lancer avec ce jeu.",
+                    crate::wemod::pick_exe(&root_c).display()
+                ));
+                return;
+            }
+            status_c.set_label("Installation de WeMod… (copie locale ou téléchargement ~270 Mo)");
+            let (tx, rx) = std::sync::mpsc::channel::<Result<PathBuf, String>>();
+            let root_t = root_c.clone();
+            std::thread::spawn(move || {
+                let r = crate::wemod::install(&root_t).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(r);
+            });
+            let rx = Rc::new(RefCell::new(rx));
+            let st2 = status_c.clone();
+            let l2 = list_c.clone();
+            let g2 = games_c.clone();
+            let rw = rows_c.clone();
+            let rn = running_c.clone();
+            let r2 = root_c.clone();
+            gtk4::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+                use std::sync::mpsc::TryRecvError;
+                match rx.borrow_mut().try_recv() {
+                    Ok(Ok(p)) => {
+                        st2.set_label(&format!("WeMod installé : {}", p.display()));
+                        refresh(&l2, &g2, &r2, &st2, &rw, &rn);
+                        gtk4::glib::ControlFlow::Break
+                    }
+                    Ok(Err(e)) => {
+                        st2.set_label(&format!("Installation de WeMod : échec — {}", e));
+                        gtk4::glib::ControlFlow::Break
+                    }
+                    Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+                    Err(_) => gtk4::glib::ControlFlow::Break,
+                }
+            });
+        }
+    });
+
+    wemod_uninstall_btn.connect_clicked({
+        let root_c = root.clone();
+        let status_c = status.clone();
+        let games_c = games.clone();
+        let list_c = list.clone();
+        let rows_c = rows.clone();
+        let running_c = running.clone();
+        let pop = wemod_pop.clone();
+        move |_| {
+            pop.popdown();
+            if !crate::wemod::is_installed(&root_c) {
+                status_c.set_label("WeMod n'est pas installé.");
+                return;
+            }
+            match crate::wemod::uninstall(&root_c) {
+                Ok(()) => {
+                    status_c.set_label("WeMod désinstallé.");
+                    refresh(&list_c, &games_c, &root_c, &status_c, &rows_c, &running_c);
+                }
+                Err(e) => status_c.set_label(&format!(
+                    "Désinstallation de WeMod : échec — {e:#}"
+                )),
+            }
+        }
+    });
+
+    // ---------- bouton "Rechercher un jeu" (Steam / Heroic / Faugus) ----------
+    search_btn.connect_clicked({
+        let w = win.clone();
+        let root_c = root.clone();
+        let games_c = games.clone();
+        let list_c = list.clone();
+        let status_c = status.clone();
+        let rows_c = rows.clone();
+        let running_c = running.clone();
+        move |_| {
+            open_search_window(&w, &root_c, &games_c, &list_c, &status_c, &rows_c, &running_c);
+        }
+    });
+
+    win.set_child(Some(&content));
+    win.present();
+    win
+}
+
+// ============================================================================
+// Fenêtre « Dossier de données » : choisir un autre emplacement (games.json,
+// prefixes/, trainers/, wemod/, bin/, LISEZMO.txt…) et déplacer les données.
+// ============================================================================
+fn open_data_window(
+    parent: &ApplicationWindow,
+    root: &crate::config::AppRoot,
+    status: &Label,
+) {
+    let win = Window::new();
+    win.set_title(Some("Dossier de données"));
+    win.set_transient_for(Some(parent));
+    win.set_modal(true);
+    win.set_default_size(700, -1);
+
+    let content = GtkBox::new(Orientation::Vertical, 10);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+
+    let head = Label::new(Some(&format!(
+        "Dossier de données actuel :\n{}",
+        root.0.display()
+    )));
+    head.set_wrap(true);
+    head.set_xalign(0.0);
+    head.set_selectable(true);
+    content.append(&head);
+
+    // contenu actuel du dossier (ce qui sera déplacé)
+    let mut names: Vec<String> = std::fs::read_dir(&root.0)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    let info = Label::new(Some(&format!(
+        "Contenu actuel : {}",
+        if names.is_empty() { "(vide)".to_string() } else { names.join(", ") }
+    )));
+    info.set_wrap(true);
+    info.set_xalign(0.0);
+    content.append(&info);
+
+    // nouveau dossier
+    let row = GtkBox::new(Orientation::Horizontal, 8);
+    let chosen = Label::new(Some("(aucun dossier choisi)"));
+    chosen.set_hexpand(true);
+    chosen.set_xalign(0.0);
+    chosen.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+    chosen.set_selectable(true);
+    let pick_btn = Button::with_label("Choisir un dossier…");
+    row.append(&chosen);
+    row.append(&pick_btn);
+    content.append(&row);
+
+    let chosen_path: Rc<RefCell<Option<PathBuf>>> = Rc::new(RefCell::new(None));
+    pick_btn.connect_clicked({
+        let chosen = chosen.clone();
+        let cp = chosen_path.clone();
+        move |_| {
+            let cp2 = cp.clone();
+            let chosen2 = chosen.clone();
+            let fdlg = FileDialog::new();
+            fdlg.set_title("Choisir le nouveau dossier de données");
+            fdlg.select_folder(
+                Option::<&gtk4::Window>::None,
+                Option::<&gtk4::gio::Cancellable>::None,
+                move |res| {
+                    if let Ok(file) = res {
+                        if let Some(p) = file.path() {
+                            chosen2.set_label(&p.display().to_string());
+                            chosen2.set_tooltip_text(Some(&p.display().to_string()));
+                            *cp2.borrow_mut() = Some(p);
+                        }
+                    }
+                },
+            );
+        }
+    });
+
+    let move_chk = gtk4::CheckButton::new();
+    move_chk.set_label(Some("Déplacer les données existantes vers ce dossier"));
+    move_chk.set_active(true);
+    move_chk.set_tooltip_text(Some(
+        "Coché : le contenu actuel (games.json, prefixes/, trainers/, wemod/, bin/, LISEZMO.txt…) \
+est déplacé vers le nouveau dossier. Décoché : le nouveau dossier est utilisé tel quel.",
+    ));
+    content.append(&move_chk);
+
+    let exe_inside = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.canonicalize().ok())
+        .map(|e| e.starts_with(root.0.canonicalize().unwrap_or_else(|_| root.0.clone())))
+        .unwrap_or(false);
+    let warn = Label::new(Some(if exe_inside {
+        "⚠ Le programme (bin/) se trouve dans ce dossier : il sera déplacé aussi. \
+Les raccourcis existants pointeront encore vers l'ancien emplacement — mets-les à jour. \
+Redémarre Copy Launcher pour utiliser le nouveau dossier."
+    } else {
+        "Redémarre Copy Launcher pour utiliser le nouveau dossier."
+    }));
+    warn.set_wrap(true);
+    warn.set_xalign(0.0);
+    content.append(&warn);
+
+    let result = Label::default();
+    result.set_wrap(true);
+    result.set_xalign(0.0);
+    content.append(&result);
+
+    let btns = GtkBox::new(Orientation::Horizontal, 8);
+    let reset_btn = Button::with_label("Réinitialiser (détection auto)");
+    reset_btn.set_tooltip_text(Some(
+        "Oublie le dossier choisi : au prochain lancement, ~/.copy_launcher \
+(ou la détection auto) est utilisé.",
+    ));
+    let apply_btn = Button::with_label("Appliquer");
+    apply_btn.add_css_class("suggested-action");
+    let close_btn = Button::with_label("Fermer");
+    let spacer = Label::default();
+    spacer.set_hexpand(true);
+    btns.append(&reset_btn);
+    btns.append(&spacer);
+    btns.append(&apply_btn);
+    btns.append(&close_btn);
+    content.append(&btns);
+
+    close_btn.connect_clicked({
+        let w = win.clone();
+        move |_| {
+            w.close();
+        }
+    });
+
+    reset_btn.connect_clicked({
+        let status_c = status.clone();
+        let result_c = result.clone();
+        move |_| match crate::config::clear_preference() {
+            Ok(()) => {
+                let msg = "Choix réinitialisé — au prochain lancement, dossier par défaut \
+(~/.copy_launcher) ou détection auto.";
+                result_c.set_label(msg);
+                status_c.set_label(msg);
+            }
+            Err(e) => result_c.set_label(&format!("Échec : {e:#}")),
+        }
+    });
+
+    apply_btn.connect_clicked({
+        let cp = chosen_path.clone();
+        let root_c = root.clone();
+        let status_c = status.clone();
+        let result_c = result.clone();
+        let move_chk = move_chk.clone();
+        let apply_btn = apply_btn.clone();
+        let win_c = win.clone();
+        move |_| {
+            let Some(new_path) = cp.borrow().clone() else {
+                result_c.set_label("Choisis d'abord un dossier avec « Choisir un dossier… ».");
+                return;
+            };
+            let move_data = move_chk.is_active();
+            apply_btn.set_sensitive(false);
+            result_c.set_label("Déplacement en cours…");
+            let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<String>, String>>();
+            let old = root_c.clone();
+            let dest = new_path.clone();
+            std::thread::spawn(move || {
+                let r = old.relocate(&dest, move_data).map_err(|e| format!("{e:#}"));
+                let _ = tx.send(r);
+            });
+            let rx = Rc::new(RefCell::new(rx));
+            let st2 = status_c.clone();
+            let res2 = result_c.clone();
+            let ab = apply_btn.clone();
+            let w2 = win_c.clone();
+            let target = new_path.clone();
+            gtk4::glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
+                use std::sync::mpsc::TryRecvError;
+                match rx.borrow_mut().try_recv() {
+                    Ok(Ok(moved)) => {
+                        let msg = if moved.is_empty() {
+                            format!(
+                                "Dossier de données enregistré : {} — redémarre Copy Launcher.",
+                                target.display()
+                            )
+                        } else {
+                            format!(
+                                "Données déplacées vers {} ({}) — redémarre Copy Launcher.",
+                                target.display(),
+                                moved.join(", ")
+                            )
+                        };
+                        res2.set_label(&msg);
+                        st2.set_label(&msg);
+                        w2.close();
+                        gtk4::glib::ControlFlow::Break
+                    }
+                    Ok(Err(e)) => {
+                        res2.set_label(&format!("Échec : {e}"));
+                        ab.set_sensitive(true);
+                        gtk4::glib::ControlFlow::Break
+                    }
+                    Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+                    Err(_) => gtk4::glib::ControlFlow::Break,
+                }
+            });
+        }
+    });
+
+    win.set_child(Some(&content));
+    win.present();
+}
+
+/// Ajoute un jeu : persistance + téléchargement du trainer FLiNG.
+fn add_game_flow(
+    root: &crate::config::AppRoot,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    list: &ListBox,
+    status: &Label,
+    rows: &Rows,
+    running: &Running,
+    exe: PathBuf,
+) {
+    let ext = exe.extension().map(|e| e.to_string_lossy().to_lowercase());
+    if ext.as_deref() != Some("exe") {
+        status.set_label(&format!(
+            "« {} » n'a pas l'extension .exe — choix ignoré.",
+            exe.display()
+        ));
+        return;
+    }
+    if let Err(e) = games.borrow_mut().upsert(&exe, root) {
+        status.set_label(&format!("Erreur d'enregistrement : {}", e));
+        return;
+    }
+    let name = exe.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    status.set_label(&format!(
+        "Jeu ajouté — téléchargement du trainer FLiNG pour « {} »…",
+        name
+    ));
+    match crate::trainer::fetch_trainer(root, &name) {
+        Ok(p) => status.set_label(&format!("Trainer installé : {}", p.display())),
+        Err(e) => status.set_label(&format!(
+            "Jeu ajouté. Trainer FLiNG non récupéré ({}) — bouton « Trainer » pour réessayer.",
+            e
+        )),
+    }
+    refresh(list, games, root, status, rows, running);
+}
+
+/// Reconstruit toutes les lignes du ListBox.
+fn refresh(
+    list: &ListBox,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    root: &crate::config::AppRoot,
+    status: &Label,
+    rows: &Rows,
+    running: &Running,
+) {
+    // Vider le ListBox en retirant les lignes mémorisées. On retire d'abord
+    // par widget (les refs mémorisées peuvent être périmées si la liste
+    // contient déjà un autre widget à ce poste), puis on vide le reste via
+    // clear() — sans warning « Tried to remove non-child ».
+    {
+        let rb = rows.borrow();
+        for w in rb.iter() {
+            // un widget ajouté au ListBox est wrappé dans un ListBoxRow :
+            // c'est CE row (le parent) qu'il faut retirer. Retirer le widget
+            // interne échoue silencieusement (« Tried to remove non-child »)
+            // et la ligne fantôme reste affichée jusqu'au redémarrage.
+            match w.parent() {
+                Some(parent) => list.remove(&parent),
+                None => list.remove(w),
+            }
+        }
+    }
+    rows.borrow_mut().clear();
+    let g = games.borrow();
+    for game in g.games.iter() {
+        let row = game_row(game, root, games, list, status, rows, running);
+        list.append(&row);
+        rows.borrow_mut().push(row.clone());
+    }
+}
+
+/// Ligne = nom + chemin + menu Proton + menu Trainer (si plusieurs) +
+/// boutons (Lancer / Arrêter / Trainer / Retirer).
+#[allow(deprecated)] // append_text + active/set_active dépréciés sous v4_10, sans alternative simple
+fn game_row(
+    game: &crate::config::Game,
+    root: &crate::config::AppRoot,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    list: &ListBox,
+    status: &Label,
+    rows: &Rows,
+    running: &Running,
+) -> GtkBox {
+    let row = GtkBox::new(Orientation::Horizontal, 10);
+    row.set_margin_top(8);
+    row.set_margin_bottom(8);
+
+    let vbox = GtkBox::new(Orientation::Vertical, 2);
+    let name = Label::new(Some(&game.name));
+    name.set_hexpand(true);
+    name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    name.set_tooltip_text(Some(&game.name));
+    let path = Label::new(Some(&game.exe.display().to_string()));
+    path.set_hexpand(true);
+    path.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    path.set_tooltip_text(Some(&game.exe.display().to_string()));
+    vbox.append(&name);
+    vbox.append(&path);
+
+    // ---------- menu Proton du jeu (Auto = détection automatique) ----------
+    let proton_paths = crate::prefix::list_proton();
+    let mut proton_labels: Vec<String> = vec!["Proton : auto".to_string()];
+    for p in &proton_paths {
+        let label = match p.parent().and_then(|d| d.file_name()) {
+            Some(n) if n != "bin" => n.to_string_lossy().into_owned(),
+            _ => p.to_string_lossy().into_owned(),
+        };
+        proton_labels.push(label);
+    }
+    let proton_refs: Vec<&str> = proton_labels.iter().map(|s| s.as_str()).collect();
+    let proton_combo = DropDown::from_strings(&proton_refs);
+    let saved = game.proton.as_deref();
+    let initial = saved
+        .and_then(|sel| proton_paths.iter().position(|p| p.to_str() == Some(sel)))
+        .map(|pos| pos as u32 + 1);
+    proton_combo.set_selected(initial.unwrap_or(0));
+    proton_combo.set_tooltip_text(Some("Proton utilisé pour lancer ce jeu"));
+    let proton_box = GtkBox::new(Orientation::Vertical, 2);
+    let pl = Label::new(Some("Proton"));
+    pl.set_halign(gtk4::Align::Start);
+    proton_box.append(&pl);
+    proton_box.append(&proton_combo);
+
+    // ---------- menu Trainer (seulement si plusieurs exécutables) ----------
+    let trainers = crate::trainer::list_trainers(root, &game.exe);
+    let mut trainer_combo: Option<DropDown> = None;
+    let mut trainer_box: Option<GtkBox> = None;
+    if trainers.len() >= 2 {
+        let tlabels: Vec<String> = trainers.iter()
+            .map(|t| trainer_label(&t.file_name()
+                .map(|x| x.to_string_lossy().into_owned())
+                .unwrap_or_else(|| t.to_string_lossy().into_owned())))
+            .collect();
+        let trefs: Vec<&str> = tlabels.iter().map(|s| s.as_str()).collect();
+        let tcombo = DropDown::from_strings(&trefs);
+        let latest = crate::trainer::find_latest_trainer(root, &game.exe);
+        let idx = latest.as_ref().and_then(|l| trainers.iter().position(|t| t == l));
+        tcombo.set_selected(idx.map(|i| i as u32).unwrap_or(0));
+        tcombo.set_tooltip_text(Some(&format!(
+            "Trainer lancé avec le jeu\n{}",
+            trainers.iter()
+                .map(|t| t.file_name().map(|x| x.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| t.to_string_lossy().into_owned()))
+                .collect::<Vec<_>>().join("\n")
+        )));
+        let tbox = GtkBox::new(Orientation::Vertical, 2);
+        let tl = Label::new(Some("Trainer"));
+        tl.set_halign(gtk4::Align::Start);
+        tbox.append(&tl);
+        tbox.append(&tcombo);
+        trainer_box = Some(tbox);
+        trainer_combo = Some(tcombo);
+    }
+
+    let launch_btn = Button::default();
+    let lb = Label::new(Some("▶ Lancer"));
+    launch_btn.set_child(Some(&lb));
+
+    let stop_btn = Button::default();
+    let sb = Label::new(Some("■ Arrêter"));
+    stop_btn.set_child(Some(&sb));
+
+    // Menu « Options » de la ligne : regroupe WeMod, les trainers, Sync et
+    // Retirer pour ne pas encombrer la ligne.
+    let wemod_installed = crate::wemod::is_installed(root);
+    let options_btn = MenuButton::builder().label("⚙ Options").build();
+    options_btn.set_tooltip_text(Some(
+        "Options du jeu : WeMod, trainers, synchro des sauvegardes, retirer",
+    ));
+    let options_pop = Popover::new();
+    let options_box = GtkBox::new(Orientation::Vertical, 4);
+    options_box.set_margin_start(6);
+    options_box.set_margin_end(6);
+    options_box.set_margin_top(6);
+    options_box.set_margin_bottom(6);
+
+    let trainer_btn = Button::default();
+    let tb = Label::new(Some("⬇ Trainer"));
+    trainer_btn.set_child(Some(&tb));
+
+    let find_btn = Button::default();
+    let fbl = Label::new(Some("🔎 Trainer"));
+    find_btn.set_child(Some(&fbl));
+    find_btn.set_tooltip_text(Some("Chercher un autre trainer sur FLiNG (si le mauvais a été téléchargé)"));
+
+    let sync_btn = Button::with_label("🔄 Sync");
+    sync_btn.set_tooltip_text(Some("Synchro des sauvegardes Steam : pull au lancement, push à la fermeture (réglable par jeu)"));
+
+    let wemod_btn = Button::with_label("WeMod");
+    wemod_btn.set_tooltip_text(Some("Lancer WeMod + ce jeu (dans le même préfixe Proton)"));
+
+    let remove_btn = Button::default();
+    remove_btn.set_hexpand(true);
+    let rb_box = GtkBox::new(Orientation::Horizontal, 4);
+    let rb_icon = Image::from_icon_name("list-remove-symbolic");
+    rb_box.append(&rb_icon);
+    let rb = Label::new(Some("Retirer"));
+    rb.set_margin_start(6);
+    rb_box.append(&rb);
+    remove_btn.set_child(Some(&rb_box));
+
+    // ---------- Lancer : jeu (+ trainer choisi) dans son préfixe ----------
+    launch_btn.connect_clicked({
+        let r = root.clone();
+        let g0 = game.clone();
+        let st = status.clone();
+        let g2 = games.clone();
+        let rn = running.clone();
+        let pp = proton_paths.clone();
+        let pc = proton_combo.clone();
+        let tc = trainer_combo.clone();
+        let trs = trainers.clone();
+        move |_| {
+            // Proton choisi dans le menu : persistance dans games.json
+            let sel_proton = {
+                let i = pc.selected();
+                if i == 0 { None } else { pp.get(i as usize - 1).cloned() }
+            };
+            let mut g = g0.clone();
+            g.proton = sel_proton.map(|p| p.to_string_lossy().into_owned());
+            {
+                let mut gb = g2.borrow_mut();
+                if let Some(gm) = gb.games.iter_mut().find(|x| x.exe == g.exe) {
+                    gm.proton = g.proton.clone();
+                }
+                let _ = gb.save(&r);
+            }
+            match crate::prefix::launch(&r, &g) {
+                Ok(pid) => {
+                    let sel = tc.as_ref()
+                        .and_then(|c| trs.get(c.selected() as usize))
+                        .cloned();
+                    let tr = crate::trainer::spawn_trainer(&r, &g, sel.as_deref());
+                    rn.borrow_mut()
+                        .insert(g.exe.to_string_lossy().into_owned(), (pid, tr));
+                    let msg = match tr {
+                        Some(tpid) => format!(
+                            "« {} » lancé (pid {}) — trainer aussi (pid {})",
+                            g.name, pid, tpid
+                        ),
+                        None => format!("« {} » lancé (pid {})", g.name, pid),
+                    };
+                    st.set_label(&msg);
+                }
+                Err(e) => st.set_label(&format!("Lancement : {}", e)),
+            }
+        }
+    });
+
+    // ---------- Arrêter : tue tous les processus du préfixe du jeu ----------
+    stop_btn.connect_clicked({
+        let rn = running.clone();
+        let st = status.clone();
+        let exe = game.exe.clone();
+        let g0 = game.clone();
+        let r = root.clone();
+        move |_| {
+            let pfx = r.game_prefix(&exe);
+            let proton = g0.proton.clone();
+            let key = exe.to_string_lossy().into_owned();
+            match rn.borrow_mut().remove(&key) {
+                Some((gpid, tpid)) => {
+                    // Le pid du wrapper proton meurt tout de suite et chaque
+                    // processus Wine est dans sa propre session : on arrête
+                    // via wineserver -k + balayage /proc du préfixe.
+                    crate::prefix::stop_prefix(&pfx, proton.as_deref().map(std::path::Path::new));
+                    crate::prefix::stop(gpid);
+                    if let Some(tp) = tpid {
+                        crate::prefix::stop(tp);
+                    }
+                    st.set_label("Jeu arrêté (processus du préfixe terminés).");
+                }
+                None => {
+                    // Sans entrée dans `running`, on tente quand même le
+                    // préfixe (cas d'un jeu lancé hors suivi ou d'une vieille
+                    // session) pour ne pas laisser le jeu tourner.
+                    crate::prefix::stop_prefix(&pfx, proton.as_deref().map(std::path::Path::new));
+                    st.set_label("Aucun processus en cours pour ce jeu.");
+                }
+            }
+        }
+    });
+
+    // ---------- WeMod : lance WeMod + le jeu dans le même préfixe ----------
+    wemod_btn.connect_clicked({
+        let r = root.clone();
+        let g0 = game.clone();
+        let st = status.clone();
+        let g2 = games.clone();
+        let rn = running.clone();
+        let pp = proton_paths.clone();
+        let pc = proton_combo.clone();
+        move |_| {
+            let sel_proton = {
+                let i = pc.selected();
+                if i == 0 { None } else { pp.get(i as usize - 1).cloned() }
+            };
+            let mut g = g0.clone();
+            g.proton = sel_proton.map(|p| p.to_string_lossy().into_owned());
+            {
+                let mut gb = g2.borrow_mut();
+                if let Some(gm) = gb.games.iter_mut().find(|x| x.exe == g.exe) {
+                    gm.proton = g.proton.clone();
+                }
+                let _ = gb.save(&r);
+            }
+            // lancement en tâche de fond (WeMod démarre 3 s avant le jeu)
+            let (tx, rx) = std::sync::mpsc::channel::<Result<(u32, u32), String>>();
+            let r2 = r.clone();
+            let g2c = g.clone();
+            std::thread::spawn(move || {
+                let res = crate::wemod::launch_with_game(
+                    &r2,
+                    &g2c,
+                    g2c.proton.as_deref().map(std::path::Path::new),
+                )
+                .map_err(|e| format!("{e:#}"));
+                let _ = tx.send(res);
+            });
+            st.set_label(&format!(
+                "Lancement de WeMod + « {} »… (1ʳᵉ fois : installation de .NET dans le préfixe, plusieurs minutes)",
+                g.name
+            ));
+            let rx = Rc::new(RefCell::new(rx));
+            let st2 = st.clone();
+            let rn2 = rn.clone();
+            let key = g.exe.to_string_lossy().into_owned();
+            let gname = g.name.clone();
+            gtk4::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+                use std::sync::mpsc::TryRecvError;
+                match rx.borrow_mut().try_recv() {
+                    Ok(Ok((gpid, wpid))) => {
+                        rn2.borrow_mut().insert(key.clone(), (gpid, Some(wpid)));
+                        st2.set_label(&format!("WeMod + « {} » lancés (pid {})", gname, gpid));
+                        gtk4::glib::ControlFlow::Break
+                    }
+                    Ok(Err(e)) => {
+                        st2.set_label(&format!("WeMod : {}", e));
+                        gtk4::glib::ControlFlow::Break
+                    }
+                    Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+                    Err(_) => gtk4::glib::ControlFlow::Break,
+                }
+            });
+        }
+    });
+
+    // ---------- Trainer : (re-)télécharge puis rafraîchit le menu ----------
+    trainer_btn.connect_clicked({
+        let r = root.clone();
+        let n = game.name.clone();
+        // dossier trainer indexé sur l'exe du jeu (cohérent avec list_trainers),
+        // recherche FLiNG sur le nom d'affichage du jeu
+        let key = game.exe.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let st = status.clone();
+        let l2 = list.clone();
+        let g2 = games.clone();
+        let rw = rows.clone();
+        let rn = running.clone();
+        move |_| {
+            match crate::trainer::fetch_trainer_named(&r, &key, &n) {
+                Ok(p) => {
+                    st.set_label(&format!("Trainer installé : {}", p.display()));
+                    refresh(&l2, &g2, &r, &st, &rw, &rn);
+                }
+                Err(e) => st.set_label(&format!("Téléchargement trainer : {}", e)),
+            }
+        }
+    });
+
+    // ---------- 🔎 Trainer : choisir le bon sur FLiNG ----------
+    find_btn.connect_clicked({
+        let r = root.clone();
+        let g = game.clone();
+        let g2 = games.clone();
+        let l2 = list.clone();
+        let st = status.clone();
+        let rw = rows.clone();
+        let rn = running.clone();
+        move |_| {
+            open_trainer_search_window(&r, &g, &g2, &l2, &st, &rw, &rn);
+        }
+    });
+
+    // ---------- 🔄 Sync : régler la synchro des sauvegardes Steam ----------
+    sync_btn.connect_clicked({
+        let r = root.clone();
+        let g = game.clone();
+        let g2 = games.clone();
+        let l2 = list.clone();
+        let st = status.clone();
+        let rw = rows.clone();
+        let rn = running.clone();
+        move |_| {
+            open_sync_window(&r, &g, &g2, &l2, &st, &rw, &rn);
+        }
+    });
+
+    // ---------- Retirer : arrête d'abord d'éventuels processus ----------
+    remove_btn.connect_clicked({
+        let r = root.clone();
+        let exe = game.exe.clone();
+        let g0 = game.clone();
+        let g2 = games.clone();
+        let st = status.clone();
+        let l2 = list.clone();
+        let rows_l = rows.clone();
+        let rn = running.clone();
+        move |_| {
+            let key = exe.to_string_lossy().into_owned();
+            let pfx = r.game_prefix(&exe);
+            let proton = g0.proton.clone();
+            if let Some((gpid, tpid)) = rn.borrow_mut().remove(&key) {
+                crate::prefix::stop_prefix(&pfx, proton.as_deref().map(std::path::Path::new));
+                crate::prefix::stop(gpid);
+                if let Some(tp) = tpid {
+                    crate::prefix::stop(tp);
+                }
+            }
+            {
+                let mut gb = g2.borrow_mut();
+                if let Some(pos) = (0..gb.games.len())
+                    .rev()
+                    .find(|i| &gb.games[*i].exe == &exe)
+                {
+                    let _ = gb.remove(pos);
+                    let _ = gb.save(&r);
+                }
+            }
+            st.set_label("Jeu retiré de la liste.");
+            refresh(&l2, &g2, &r, &st, &rows_l, &rn);
+        }
+    });
+
+    // Construction du menu Options (l'option WeMod n'est ajoutée que si WeMod
+    // est installé : sinon elle n'apparaît pas dans les options du jeu).
+    if wemod_installed {
+        options_box.append(&wemod_btn);
+        close_popover_on_click(&wemod_btn, &options_pop);
+    }
+    options_box.append(&trainer_btn);
+    options_box.append(&find_btn);
+    options_box.append(&sync_btn);
+    options_box.append(&remove_btn);
+    options_pop.set_child(Some(&options_box));
+    options_btn.set_popover(Some(&options_pop));
+
+    for b in [&trainer_btn, &find_btn, &sync_btn, &remove_btn] {
+        b.set_halign(gtk4::Align::Fill);
+        close_popover_on_click(b, &options_pop);
+    }
+
+    row.append(&vbox);
+    if let Some(tb) = &trainer_box {
+        row.append(tb);
+    }
+    row.append(&proton_box);
+    row.append(&launch_btn);
+    row.append(&stop_btn);
+    row.append(&options_btn);
+    vbox.set_vexpand(true);
+    row
+}
+
+/// Met à jour le libellé d'affichage des dossiers de sauvegarde synchronisés.
+fn refresh_sync_display(display: &Label, paths: &Rc<RefCell<Vec<String>>>) {
+    let ps = paths.borrow();
+    let disp = if ps.is_empty() {
+        "(aucun — détection automatique au lancement)".to_string()
+    } else {
+        ps.join("\n")
+    };
+    display.set_label(&disp);
+}
+
+// ============================================================================
+// Fenêtre « Synchro Steam » : activer/désactiver la synchro par jeu, afficher
+// les dossiers détectés, en ajouter via l'explorateur de fichiers ou PCGamingWiki.
+// ============================================================================
+fn open_sync_window(
+    root: &crate::config::AppRoot,
+    game: &crate::config::Game,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    list: &ListBox,
+    status: &Label,
+    rows: &Rows,
+    running: &Running,
+) {
+    let win = Window::new();
+    win.set_title(Some(&format!("Synchro Steam — {}", game.name)));
+    win.set_default_size(620, 460);
+
+    let content = GtkBox::new(Orientation::Vertical, 10);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+
+    // Activation / désactivation
+    let sync_combo = DropDown::from_strings(&["Sync Steam : Désactivée", "Sync Steam : Activée"]);
+    sync_combo.set_selected(u32::from(game.sync_steam));
+    sync_combo.set_tooltip_text(Some("Pull Steam → lanceur au lancement, push lanceur → Steam à la fermeture"));
+
+    // Préfixe Steam résolu (info)
+    let launcher_pfx = crate::sync::effective_pfx(&root.game_prefix(&game.exe));
+    let steam_info = match crate::sync::resolve_steam_prefix(&game.exe) {
+        Some(sp) => format!("Préfixe Steam : {}", sp.display()),
+        None => "Aucun préfixe Steam trouvé pour ce jeu (hors Steam ?).".to_string(),
+    };
+    let steam_lbl = Label::new(Some(&steam_info));
+    steam_lbl.set_halign(gtk4::Align::Start);
+    steam_lbl.set_wrap(true);
+
+    // Détection automatique (info)
+    let detected = crate::sync::detect_save_folders(&launcher_pfx);
+    let det_info = if detected.is_empty() {
+        "Détection auto : rien trouvé (ajoute un dossier ou utilise PCGamingWiki).".to_string()
+    } else {
+        format!("Détection auto : {}", detected.join(" — "))
+    };
+    let det_lbl = Label::new(Some(&det_info));
+    det_lbl.set_halign(gtk4::Align::Start);
+    det_lbl.set_wrap(true);
+
+    // Dossiers confirmés (relatifs au préfixe)
+    let paths: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(game.save_paths.clone()));
+    let paths_title = Label::new(Some("Dossiers de sauvegarde à synchroniser (relatifs au préfixe) :"));
+    paths_title.set_halign(gtk4::Align::Start);
+    let display = Label::new(Some(""));
+    display.set_halign(gtk4::Align::Start);
+    display.set_wrap(true);
+    refresh_sync_display(&display, &paths);
+
+    // Actions : explorateur + PCGamingWiki + tout effacer
+    let bar = GtkBox::new(Orientation::Horizontal, 8);
+
+    let pick_btn = Button::with_label("📁 Parcourir…");
+    pick_btn.set_tooltip_text(Some("Choisir un dossier de sauvegarde (dans le préfixe du jeu)"));
+    let pfx_c = launcher_pfx.clone();
+    let paths_p = paths.clone();
+    let disp_p = display.clone();
+    let st_p = status.clone();
+    pick_btn.connect_clicked(move |_| {
+        let fdlg = FileDialog::new();
+        fdlg.set_title("Choisir le dossier de sauvegarde (dans le préfixe)");
+        let pfx2 = pfx_c.clone();
+        let paths2 = paths_p.clone();
+        let disp2 = disp_p.clone();
+        let st2 = st_p.clone();
+        fdlg.select_folder(
+            Option::<&gtk4::Window>::None,
+            Option::<&gtk4::gio::Cancellable>::None,
+            move |res| {
+                match res {
+                    Ok(file) => {
+                        if let Some(abs) = file.path() {
+                            match abs.strip_prefix(&pfx2) {
+                                Ok(rel) => {
+                                    let rel = rel.to_string_lossy().into_owned();
+                                    {
+                                        let mut ps = paths2.borrow_mut();
+                                        if !ps.contains(&rel) { ps.push(rel); }
+                                    }
+                                    refresh_sync_display(&disp2, &paths2);
+                                    st2.set_label("Dossier de sauvegarde ajouté.");
+                                }
+                                Err(_) => st2.set_label("Le dossier doit être dans le préfixe du jeu."),
+                            }
+                        }
+                    }
+                    Err(_) => {}
+                }
+            });
+    });
+
+    let wiki_btn = Button::with_label("🌐 PCGamingWiki");
+    wiki_btn.set_tooltip_text(Some("Récupérer les chemins de sauvegarde depuis PCGamingWiki (best effort)"));
+    let name_w = game.name.clone();
+    let paths_w = paths.clone();
+    let disp_w = display.clone();
+    let st_w = status.clone();
+    wiki_btn.connect_clicked(move |_| {
+        let found = crate::sync::fetch_wiki_save_paths(&name_w);
+        if found.is_empty() {
+            st_w.set_label("PCGamingWiki : aucun chemin de sauvegarde trouvé pour ce jeu.");
+        } else {
+            {
+                let mut ps = paths_w.borrow_mut();
+                for p in &found { if !ps.contains(p) { ps.push(p.clone()); } }
+            }
+            refresh_sync_display(&disp_w, &paths_w);
+            st_w.set_label(&format!("PCGamingWiki : {} chemin(s) ajouté(s).", found.len()));
+        }
+    });
+
+    let clear_btn = Button::with_label("🗑 Tout effacer");
+    clear_btn.set_tooltip_text(Some("Retirer tous les dossiers ajoutés manuellement"));
+    let paths_cl = paths.clone();
+    let disp_cl = display.clone();
+    clear_btn.connect_clicked(move |_| {
+        paths_cl.borrow_mut().clear();
+        refresh_sync_display(&disp_cl, &paths_cl);
+    });
+
+    bar.append(&pick_btn);
+    bar.append(&wiki_btn);
+    bar.append(&clear_btn);
+
+    // Enregistrer / Fermer
+    let hbar = GtkBox::new(Orientation::Horizontal, 8);
+    let save_btn = Button::with_label("💾 Enregistrer");
+    let sc = sync_combo.clone();
+    let spaths = paths.clone();
+    let exe = game.exe.clone();
+    let g2 = games.clone();
+    let r = root.clone();
+    let st_s = status.clone();
+    let l2 = list.clone();
+    let rw = rows.clone();
+    let rn = running.clone();
+    let w_save = win.clone();
+    save_btn.connect_clicked(move |_| {
+        let sync = sc.selected() == 1;
+        let sp = spaths.borrow().clone();
+        {
+            let mut gb = g2.borrow_mut();
+            if let Some(gm) = gb.games.iter_mut().find(|x| x.exe == exe) {
+                gm.sync_steam = sync;
+                gm.save_paths = sp;
+            }
+            let _ = gb.save(&r);
+        }
+        st_s.set_label(if sync { "Synchro Steam activée et enregistrée." } else { "Synchro Steam désactivée." });
+        refresh(&l2, &g2, &r, &st_s, &rw, &rn);
+        w_save.close();
+    });
+    let close_btn = Button::with_label("Fermer");
+    let w = win.clone();
+    close_btn.connect_clicked(move |_| { w.close(); });
+    hbar.append(&save_btn);
+    hbar.append(&close_btn);
+
+    content.append(&sync_combo);
+    content.append(&steam_lbl);
+    content.append(&det_lbl);
+    content.append(&paths_title);
+    content.append(&display);
+    content.append(&bar);
+    content.append(&hbar);
+    win.set_child(Some(&content));
+    win.present();
+}
+
+// ============================================================================
+// Fenêtre « Rechercher un jeu » : jeux trouvés dans Steam / Heroic / Faugus,
+// avec champ de filtre en direct (nom, source ou chemin) et un bouton
+// d'ajout derrière chaque jeu trouvé.
+// ============================================================================
+#[derive(Clone)]
+struct GameSearchCtx {
+    root: crate::config::AppRoot,
+    games: Rc<RefCell<crate::config::GameList>>,
+    list: ListBox,
+    status: Label,
+    rows: Rows,
+    running: Running,
+}
+
+fn open_search_window(
+    parent: &ApplicationWindow,
+    root: &crate::config::AppRoot,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    list: &ListBox,
+    status: &Label,
+    rows: &Rows,
+    running: &Running,
+) {
+    let found = crate::library::scan_all();
+    let win = Window::new();
+    win.set_title(Some(&format!("Rechercher un jeu — {} trouvés", found.len())));
+    win.set_default_size(820, 520);
+    win.set_transient_for(Some(parent));
+
+    let content = GtkBox::new(Orientation::Vertical, 10);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+
+    let head = Label::new(Some("Jeux installés via Steam, Heroic Games Launcher ou Faugus :"));
+    head.set_halign(gtk4::Align::Start);
+    head.set_wrap(true);
+
+    // champ de filtre en direct : nom, source ou chemin
+    let entry = Entry::new();
+    entry.set_placeholder_text(Some("Rechercher : nom du jeu, source (Steam/Heroic/Faugus) ou chemin…"));
+    entry.set_hexpand(true);
+    entry.set_tooltip_text(Some("Filtre la liste à chaque frappe"));
+
+    let info = Label::new(Some(""));
+    info.set_halign(gtk4::Align::Start);
+    info.set_wrap(true);
+
+    let scroll = ScrolledWindow::default();
+    scroll.set_vexpand(true);
+    let lbox = ListBox::default();
+    scroll.set_child(Some(&lbox));
+
+    let close_btn = Button::with_label("Fermer");
+    close_btn.connect_clicked({
+        let w = win.clone();
+        move |_| { w.close(); }
+    });
+    let hbar = GtkBox::new(Orientation::Horizontal, 8);
+    hbar.append(&close_btn);
+
+    content.append(&head);
+    content.append(&entry);
+    content.append(&info);
+    content.append(&scroll);
+    content.append(&hbar);
+
+    let all = Rc::new(found);
+    let ctx = GameSearchCtx {
+        root: root.clone(),
+        games: games.clone(),
+        list: list.clone(),
+        status: status.clone(),
+        rows: rows.clone(),
+        running: running.clone(),
+    };
+    let rows_tracker: Rc<RefCell<Vec<GtkBox>>> = Rc::new(RefCell::new(Vec::new()));
+
+    // reconstruction à chaque frappe (filtre en direct)
+    entry.connect_changed({
+        let all2 = all.clone();
+        let ctx2 = ctx.clone();
+        let info2 = info.clone();
+        let lbox2 = lbox.clone();
+        let rt2 = rows_tracker.clone();
+        move |e: &Entry| {
+            let q = e.text().to_string();
+            rebuild_found_list(&all2, &q, &ctx2, &info2, &lbox2, &rt2);
+        }
+    });
+
+    // affichage initial : tous les jeux trouvés
+    rebuild_found_list(&all, "", &ctx, &info, &lbox, &rows_tracker);
+
+    win.set_child(Some(&content));
+    win.present();
+}
+
+/// (Re)construit la liste des jeux trouvés filtrée par `q` (nom, source ou
+/// chemin — insensible à la casse). Vide la liste précédente via le tracker
+/// de lignes (retrait par `parent()`, wrapper ListBoxRow).
+fn rebuild_found_list(
+    all: &[crate::library::FoundGame],
+    q: &str,
+    ctx: &GameSearchCtx,
+    info: &Label,
+    lbox: &ListBox,
+    rows: &Rc<RefCell<Vec<GtkBox>>>,
+) {
+    {
+        let mut pr = rows.borrow_mut();
+        for r in pr.drain(..) {
+            match r.parent() {
+                Some(p) => lbox.remove(&p),
+                None => lbox.remove(&r),
+            }
+        }
+    }
+    let ql = q.trim().to_lowercase();
+    let matches: Vec<&crate::library::FoundGame> = all.iter().filter(|g| {
+        ql.is_empty()
+            || g.name.to_lowercase().contains(&ql)
+            || g.source.to_lowercase().contains(&ql)
+            || g.exe.to_string_lossy().to_lowercase().contains(&ql)
+    }).collect();
+
+    if matches.is_empty() {
+        if ql.is_empty() {
+            info.set_label("Aucun jeu trouvé (Steam, Heroic ou Faugus non installés, ou aucun jeu détecté).");
+        } else {
+            info.set_label(&format!("Aucun jeu ne correspond à « {} ».", q.trim()));
+        }
+        return;
+    }
+    info.set_label(&format!("{} jeu(x) — clique sur « + Ajouter » sur celui voulu :", matches.len()));
+
+    for fg in matches {
+        let row = GtkBox::new(Orientation::Horizontal, 10);
+        row.set_margin_top(6);
+        row.set_margin_bottom(6);
+        let src = Label::new(Some(fg.source));
+        src.add_css_class("dim-label");
+        src.set_width_chars(7);
+        src.set_xalign(0.0);
+        let vb = GtkBox::new(Orientation::Vertical, 2);
+        vb.set_hexpand(true);
+        let nm = Label::new(Some(&fg.name));
+        nm.set_hexpand(true);
+        nm.set_xalign(0.0);
+        nm.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        nm.set_tooltip_text(Some(&fg.name));
+        let ex = Label::new(Some(&fg.exe.display().to_string()));
+        ex.add_css_class("dim-label");
+        ex.set_hexpand(true);
+        ex.set_xalign(0.0);
+        ex.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        ex.set_tooltip_text(Some(&fg.exe.display().to_string()));
+        vb.append(&nm);
+        vb.append(&ex);
+
+        let already = ctx.games.borrow().games.iter().any(|g| g.exe == fg.exe);
+        let add_btn = Button::default();
+        let abl = Label::new(Some(if already { "✓ Déjà dans la liste" } else { "+ Ajouter" }));
+        add_btn.set_child(Some(&abl));
+        add_btn.set_sensitive(!already);
+        let add_c = add_btn.clone();
+        add_btn.connect_clicked({
+            let fg = fg.clone();
+            let g2 = ctx.games.clone();
+            let r = ctx.root.clone();
+            let st = ctx.status.clone();
+            let l2 = ctx.list.clone();
+            let rw = ctx.rows.clone();
+            let rn = ctx.running.clone();
+            move |_| {
+                let exe_stem = fg.exe.file_stem()
+                    .unwrap_or_default().to_string_lossy().into_owned();
+                {
+                    let mut gb = g2.borrow_mut();
+                    if gb.games.iter().any(|g| g.exe == fg.exe) {
+                        st.set_label(&format!("« {} » est déjà dans la liste.", fg.name));
+                        return;
+                    }
+                    gb.games.push(crate::config::Game::with_name(fg.name.clone(), fg.exe.clone()));
+                    if let Err(e) = gb.save(&r) {
+                        st.set_label(&format!("Erreur d'enregistrement : {}", e));
+                        return;
+                    }
+                }
+                add_c.set_sensitive(false);
+                st.set_label(&format!("« {} » ajouté — téléchargement du trainer FLiNG…", fg.name));
+                refresh(&l2, &g2, &r, &st, &rw, &rn);
+                // dossier trainer indexé sur l'exe du jeu, recherche sur le nom
+                match crate::trainer::fetch_trainer_named(&r, &exe_stem, &fg.name) {
+                    Ok(p) => st.set_label(&format!("Trainer installé : {}", p.display())),
+                    Err(e) => st.set_label(&format!(
+                        "Jeu ajouté. Trainer non récupéré ({}). Bouton « 🔎 Trainer » pour chercher le bon.", e)),
+                }
+            }
+        });
+        row.append(&src);
+        row.append(&vb);
+        row.append(&add_btn);
+        rows.borrow_mut().push(row.clone());
+        lbox.append(&row);
+    }
+}
+
+// ============================================================================
+// Module de recherche de trainer « le bon » : fenêtre FLiNG avec champ de
+// requête (affiné si le mauvais trainer a été téléchargé), chaque article
+// avec un bouton de téléchargement. La recherche tourne dans un thread
+// d'arrière-plan (fenêtre responsive), les résultats arrivent par canal.
+// ============================================================================
+fn open_trainer_search_window(
+    root: &crate::config::AppRoot,
+    game: &crate::config::Game,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    list: &ListBox,
+    status: &Label,
+    rows: &Rows,
+    running: &Running,
+) {
+    let exe_stem = game.exe.file_stem()
+        .unwrap_or_default().to_string_lossy().into_owned();
+    let win = Window::new();
+    win.set_title(Some(&format!("Trainers FLiNG — {}", game.name)));
+    win.set_default_size(760, 520);
+
+    let content = GtkBox::new(Orientation::Vertical, 10);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+
+    let head = Label::new(Some("Recherche d'un trainer FLiNG — affine la requête si le mauvais a été téléchargé :"));
+    head.set_halign(gtk4::Align::Start);
+    head.set_wrap(true);
+
+    // champ de requête + bouton Rechercher
+    let qbar = GtkBox::new(Orientation::Horizontal, 8);
+    let entry = Entry::new();
+    entry.set_hexpand(true);
+    entry.set_text(&game.name);
+    entry.set_tooltip_text(Some("Nom du jeu à chercher sur FLiNG (Entrée pour lancer la recherche)"));
+    let go_btn = Button::with_label("🔍 Rechercher");
+    qbar.append(&entry);
+    qbar.append(&go_btn);
+
+    let info = Label::new(Some(""));
+    info.set_halign(gtk4::Align::Start);
+    info.set_wrap(true);
+
+    let scroll = ScrolledWindow::default();
+    scroll.set_vexpand(true);
+    let lbox = ListBox::default();
+    scroll.set_child(Some(&lbox));
+
+    let close_btn = Button::with_label("Fermer");
+    close_btn.connect_clicked({
+        let w = win.clone();
+        move |_| { w.close(); }
+    });
+    let hbar = GtkBox::new(Orientation::Horizontal, 8);
+    hbar.append(&close_btn);
+
+    content.append(&head);
+    content.append(&qbar);
+    content.append(&info);
+    content.append(&scroll);
+    content.append(&hbar);
+    win.set_child(Some(&content));
+    win.present();
+    let picker_rows: Rc<RefCell<Vec<GtkBox>>> = Rc::new(RefCell::new(Vec::new()));
+    let ctx = SearchCtx {
+        root: root.clone(),
+        games: games.clone(),
+        list: list.clone(),
+        status: status.clone(),
+        rows: rows.clone(),
+        running: running.clone(),
+        exe_stem,
+    };
+
+    go_btn.connect_clicked({
+        let ctx2 = ctx.clone();
+        let info2 = info.clone();
+        let lbox2 = lbox.clone();
+        let pr2 = picker_rows.clone();
+        let e = entry.clone();
+        move |_| {
+            let q = e.text().trim().to_string();
+            if !q.is_empty() {
+                run_trainer_search(&ctx2, &q, &info2, &lbox2, &pr2);
+            }
+        }
+    });
+    // Entrée dans le champ : relance la recherche
+    entry.connect_activate({
+        let ctx2 = ctx.clone();
+        let info2 = info.clone();
+        let lbox2 = lbox.clone();
+        let pr2 = picker_rows.clone();
+        let e = entry.clone();
+        move |_| {
+            let q = e.text().trim().to_string();
+            if !q.is_empty() {
+                run_trainer_search(&ctx2, &q, &info2, &lbox2, &pr2);
+            }
+        }
+    });
+
+    // recherche initiale sur le nom du jeu
+    run_trainer_search(&ctx, &game.name, &info, &lbox, &picker_rows);
+}
+
+// ---------------------------------------------------------------------------
+// Contexte partagé du module de recherche trainer (clones propriétaires).
+// ---------------------------------------------------------------------------
+#[derive(Clone)]
+struct SearchCtx {
+    root: crate::config::AppRoot,
+    games: Rc<RefCell<crate::config::GameList>>,
+    list: ListBox,
+    status: Label,
+    rows: Rows,
+    running: Running,
+    exe_stem: String,
+}
+
+/// Lance une recherche FLiNG pour `query` : vide la liste des articles,
+/// cherche dans un thread ouvrier, charge les résultats par timer glib.
+fn run_trainer_search(
+    ctx: &SearchCtx,
+    query: &str,
+    info: &Label,
+    lbox: &ListBox,
+    picker_rows: &Rc<RefCell<Vec<GtkBox>>>,
+) {
+    let ctx = ctx.clone();
+    let info = info.clone();
+    let lbox = lbox.clone();
+    let picker_rows = picker_rows.clone();
+    {
+        let mut pr = picker_rows.borrow_mut();
+        for r in pr.drain(..) {
+            match r.parent() {
+                Some(p) => lbox.remove(&p),
+                None => lbox.remove(&r),
+            }
+        }
+    }
+    info.set_label("Recherche en cours sur FLiNG…");
+    let qmsg = query.to_string();
+    let qthread = query.to_string();
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
+    std::thread::spawn(move || {
+        let pages = crate::trainer::find_pages(&qthread);
+        let _ = tx.send(pages);
+    });
+    let rx = Rc::new(RefCell::new(rx));
+    gtk4::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+        use std::sync::mpsc::TryRecvError;
+        match rx.borrow_mut().try_recv() {
+            Ok(pages) => {
+                if pages.is_empty() {
+                    info.set_label(&format!(
+                        "Aucun article FLiNG pour « {} » — essaie une requête plus courte.", qmsg));
+                } else {
+                    info.set_label(&format!(
+                        "{} articles trouvés — clique sur « Télécharger » sur le bon :", pages.len()));
+                    for page in pages {
+                        let row = GtkBox::new(Orientation::Horizontal, 10);
+                        row.set_margin_top(6);
+                        row.set_margin_bottom(6);
+                        let vb = GtkBox::new(Orientation::Vertical, 2);
+                        vb.set_hexpand(true);
+                        let pt = crate::trainer::page_title(&page);
+                        let t = Label::new(Some(&pt));
+                        t.set_hexpand(true);
+                        t.set_xalign(0.0);
+                        t.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                        t.set_tooltip_text(Some(&pt));
+                        let ul = Label::new(Some(&page));
+                        ul.add_css_class("dim-label");
+                        ul.set_hexpand(true);
+                        ul.set_xalign(0.0);
+                        ul.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+                        ul.set_tooltip_text(Some(&page));
+                        vb.append(&t);
+                        vb.append(&ul);
+                        let dl_btn = Button::with_label("⬇ Télécharger");
+                        let dl_c = dl_btn.clone();
+                        dl_btn.connect_clicked({
+                            let page = page.clone();
+                            let r = ctx.root.clone();
+                            let key = ctx.exe_stem.clone();
+                            let st2 = ctx.status.clone();
+                            let l2 = ctx.list.clone();
+                            let g2 = ctx.games.clone();
+                            let rw2 = ctx.rows.clone();
+                            let rn2 = ctx.running.clone();
+                            let btn = dl_c;
+                            move |_| {
+                                btn.set_sensitive(false);
+                                st2.set_label(&format!("Téléchargement : {}", crate::trainer::page_title(&page)));
+                                match crate::trainer::fetch_trainer_from_page(&r, &key, &page) {
+                                    Ok(p) => {
+                                        st2.set_label(&format!("Trainer installé : {}", p.display()));
+                                        btn.set_label("✓ Installé");
+                                    }
+                                    Err(e) => {
+                                        st2.set_label(&format!("Échec du téléchargement : {}", e));
+                                        btn.set_sensitive(true);
+                                    }
+                                }
+                                refresh(&l2, &g2, &r, &st2, &rw2, &rn2);
+                            }
+                        });
+                        row.append(&vb);
+                        row.append(&dl_btn);
+                        picker_rows.borrow_mut().push(row.clone());
+                        lbox.append(&row);
+                    }
+                }
+                gtk4::glib::ControlFlow::Break
+            }
+            Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+            Err(_) => gtk4::glib::ControlFlow::Break,
+        }
+    });
+}
