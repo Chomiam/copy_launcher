@@ -86,6 +86,6 @@ GPL-3.0-or-later (voir `LICENSE`).
 
 ## remerciements
 
-un grand merci a linuxon (julien638) pour sa contribution et qwen4 ^^
+Un grand merci a Linuxon (julien684) pour sa contribution et Qwen4 🤖
 
 ![screen](Capture.png)
