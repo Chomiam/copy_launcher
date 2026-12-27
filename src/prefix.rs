@@ -579,6 +579,18 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>,
         if std::env::var("WINEDLLOVERRIDES").is_ok() {
             cmd.env("WINEDLLOVERRIDES", "d3d11=n;d3d9=n;d3d10core=n;dxgi=n");
         }
+        // .NET 2.0/1.x (ex. le bootstrapper WinForms « Control Launcher ») :
+        // le mscoree natif de .NET 4.8 forcé pour WeMod ne peut pas exécuter
+        // ces applis (stack overflow au démarrage) ; forcer le mscoree builtin
+        // (Wine Mono) pour CE processus seulement, sans toucher au préfixe.
+        if exe_targets_old_clr(exe) {
+            let mut ov = std::env::var("WINEDLLOVERRIDES").unwrap_or_default();
+            if !ov.trim().is_empty() {
+                ov.push(';');
+            }
+            ov.push_str("*mscoree=b");
+            cmd.env("WINEDLLOVERRIDES", ov);
+        }
         // X11/Wayland : propagate DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR, session
         inherit_display_env(&mut cmd);
         // log du jeu : en-tête (version du lanceur, distribution, Proton) puis
@@ -620,6 +632,14 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>,
         if let Some(ref c) = dxvk_conf {
             cmd.env("DXVK_CONFIG_FILE", c);
         }
+        if exe_targets_old_clr(exe) {
+            let mut ov = std::env::var("WINEDLLOVERRIDES").unwrap_or_default();
+            if !ov.trim().is_empty() {
+                ov.push(';');
+            }
+            ov.push_str("*mscoree=b");
+            cmd.env("WINEDLLOVERRIDES", ov);
+        }
         inherit_display_env(&mut cmd);
         append_log(prefix_dir, &log_header(exe, prefix_dir, None, Some(&wine), args));
         redirect_to_log(&mut cmd, prefix_dir);
@@ -632,6 +652,28 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>,
     anyhow::bail!(
         "Ni Proton ni Wine trouvés — installez les dépendances (bouton 'Dépendances')."
     )
+}
+
+/// Vrai si l'exécutable cible l'ancien CLR .NET (2.0/1.x) : le mscoree natif
+/// de .NET Framework 4.8 (forcé dans les préfixes pour WeMod/AuxiliaryService)
+/// ne sait pas exécuter ces applis et elles plantent au démarrage
+/// (stack overflow). On leur passe alors `*mscoree=b` (Wine Mono) via
+/// WINEDLLOVERRIDES, à ce lancement seulement.
+fn exe_targets_old_clr(exe: &Path) -> bool {
+    use std::io::Read;
+    let mut f = match std::fs::File::open(exe) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let mut buf = vec![0u8; 2 * 1024 * 1024];
+    let n = match f.read(&mut buf) {
+        Ok(n) => n,
+        Err(_) => return false,
+    };
+    let data = &buf[..n];
+    [&b"v2.0.50727"[..], &b"v1.1.4322"[..], &b"v1.0.3705"[..]]
+        .iter()
+        .any(|tag| data.windows(tag.len()).any(|w| w == *tag))
 }
 
 /// Tous les Proton valides trouvés (tools Steam d'abord, puis PATH, puis
@@ -719,6 +761,24 @@ fn proc_cmdline(pid: u32) -> String {
     s
 }
 
+/// Vrai si le processus a un exécutable (mappé) dans le dossier `dir` (chemin
+/// unix minuscule terminé par « / »). Les jeux Wine changent leur cmdline en
+/// nom nu ("./Jeu.exe") mais /proc/<pid>/maps garde le chemin absolu.
+fn pid_maps_dir(pid: u32, dir: &str) -> bool {
+    let b = match std::fs::read(format!("/proc/{}/maps", pid)) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    let s = String::from_utf8_lossy(&b).to_lowercase();
+    s.lines().any(|l| {
+        if let Some(path) = l.split_whitespace().last() {
+            path.starts_with(dir) && path.ends_with(".exe")
+        } else {
+            false
+        }
+    })
+}
+
 /// Vrai si le processus du jeu `exe` tourne dans le préfixe donné.
 /// On match le nom de l'exécutable (comm ou cmdline) ET l'appartenance au
 /// préfixe : le pid rendu par `proton run` n'est pas fiable (le wrapper rend
@@ -731,6 +791,16 @@ pub fn game_process_running(prefix_dir: &Path, exe: &Path) -> bool {
     if exe_name.is_empty() {
         return false;
     }
+    // Dossier du jeu : un bootstrapper (Control.exe) lance un exe voisin
+    // (Control_DX12.exe) dont la cmdline peut être relative ("./Control_DX12.exe")
+    // → on regarde aussi dans /proc/<pid>/maps l'image mappée dans ce dossier.
+    let dir_unix = exe
+        .parent()
+        .map(|d| format!("{}/", d.to_string_lossy().trim_end_matches('/')).to_lowercase());
+    let exe_dir_key = exe.parent().map(|d| {
+        let unix = d.to_string_lossy().replace('/', "\\");
+        format!("z:{}\\", unix.trim_end_matches('\\')).to_lowercase()
+    });
     let me = std::process::id();
     let rd = match std::fs::read_dir("/proc") {
         Ok(r) => r,
@@ -755,12 +825,25 @@ pub fn game_process_running(prefix_dir: &Path, exe: &Path) -> bool {
         let comm_match = !comm.is_empty()
             && (comm == exe_name
                 || (comm.len() >= 15 && exe_name.starts_with(&comm)));
-        let cmd_match = !comm_match && {
-            let c = proc_cmdline(pid);
-            !c.is_empty() && c.contains(&exe_name)
-        };
-        if (comm_match || cmd_match) && proc_matches_prefix(pid, prefix_dir) {
-            return true;
+        // Jeux à bootstrapper qui lancent un exe voisin (Control.exe →
+        // Control_DX12.exe / Control_DX11.exe, launchers du même dossier) :
+        // on considère aussi comme « le jeu » tout exe du dossier du jeu.
+        let c = proc_cmdline(pid);
+        let cmd_match = !comm_match && !c.is_empty() && c.contains(&exe_name);
+        let dir_match = exe_dir_key
+            .as_ref()
+            .map(|k| !c.is_empty() && c.contains(k.as_str()))
+            .unwrap_or(false);
+        if comm_match || cmd_match || dir_match {
+            if proc_matches_prefix(pid, prefix_dir) {
+                return true;
+            }
+            continue;
+        }
+        if let Some(ref dir) = dir_unix {
+            if proc_matches_prefix(pid, prefix_dir) && pid_maps_dir(pid, dir) {
+                return true;
+            }
         }
     }
     false

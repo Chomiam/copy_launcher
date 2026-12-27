@@ -19,6 +19,10 @@ Lanceur de jeux Windows (`.exe`) pour Linux, en GTK4 (gtk-rs) :
   de WeMod (préparation .NET du préfixe, plusieurs minutes) ;
 - **popup de nouvelle version** avec commandes copiables pour mettre à jour via eopkg,
   deb et rpm ;
+- **jeux à lanceur .NET 2.0 / bootstrapper** (ex. Control) : le bootstrapper s'exécute
+  avec Wine Mono le temps du lancement, et le vrai jeu lancé depuis le même dossier
+  (`Control_DX12.exe`…) est suivi correctement (WeMod reste ouvert jusqu'à la fin,
+  anti-double lancement fiable) ;
 - **dossier de données configurable** : par défaut `~/.copy_launcher` (dossier caché du dossier personnel), déplaçable depuis l'interface.
 
 ## Dossier de données
@@ -57,20 +61,20 @@ copy_launcher --check-update                   # vérifie s'il existe une nouvel
 Solus :
 
 ```sh
-sudo eopkg -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.11/copy_launcher-1.1.11-1-1-x86_64.eopkg
+sudo eopkg -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.12/copy_launcher-1.1.12-1-1-x86_64.eopkg
 ```
 
 Debian/Ubuntu :
 
 ```sh
-curl -fsSL -O https://github.com/papycopy/copy_launcher/releases/download/v1.1.11/copy_launcher_1.1.11-1_amd64.deb
-sudo apt install ./copy_launcher_1.1.11-1_amd64.deb
+curl -fsSL -O https://github.com/papycopy/copy_launcher/releases/download/v1.1.12/copy_launcher_1.1.12-1_amd64.deb
+sudo apt install ./copy_launcher_1.1.12-1_amd64.deb
 ```
 
 Fedora/RHEL/openSUSE :
 
 ```sh
-sudo dnf -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.11/copy_launcher-1.1.11-1.x86_64.rpm
+sudo dnf -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.12/copy_launcher-1.1.12-1.x86_64.rpm
 ```
 
 Dépendance : GTK4 (`libgtk-4` sur Solus, `libgtk-4-1` sur Debian, `gtk4` sur Fedora).

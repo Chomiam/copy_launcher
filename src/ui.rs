@@ -501,12 +501,16 @@ fn show_update_popup(parent: &ApplicationWindow, u: &crate::update::Update) {
         let url = u.url.clone();
         move |_| {
             let launcher = gtk4::UriLauncher::new(&url);
+            let w2 = w.clone();
             launcher.launch(
                 Some(&w),
                 Option::<&gtk4::gio::Cancellable>::None,
-                |_| {},
+                move |_| {
+                    // Fermer APRÈS la requête (portail/navigateur) : fermer la
+                    // fenêtre parente juste après launch() annulait l'ouverture.
+                    w2.close();
+                },
             );
-            w.close();
         }
     });
     close_btn.connect_clicked({
