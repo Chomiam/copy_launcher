@@ -90,7 +90,7 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     content.set_margin_bottom(16);
 
     let bar = GtkBox::new(Orientation::Horizontal, 10);
-    let title = Label::new(Some("Copy Launcher"));
+    let title = Label::new(Some(&format!("Copy Launcher {}", crate::config::VERSION)));
     title.set_hexpand(true);
 
     let add_btn = Button::default();
@@ -137,7 +137,7 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     // ---------- fenêtre principale (créée tôt : les handlers en ont besoin) ----
     let win = ApplicationWindow::builder()
         .application(app)
-        .title("Copy Launcher")
+        .title(&format!("Copy Launcher {}", crate::config::VERSION))
         .default_width(1400)
         .default_height(620)
         .build();

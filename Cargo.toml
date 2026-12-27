@@ -1,6 +1,6 @@
 [package]
 name = "copy_launcher"
-version = "1.1.7"
+version = "1.1.8"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Launcher de jeux Windows (.exe) avec Proton/Wine et préfixes indépendants par jeu, UI GTK moderne (gtk-rs)"
