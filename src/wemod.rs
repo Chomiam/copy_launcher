@@ -324,6 +324,11 @@ fn ensure_prefix_deps(
             c.status()
                 .with_context(|| format!("lancement de wine {:?}", args))
         };
+        // Proton remplace les fake-dll de Microsoft.NET par des liens symboliques
+        // vers son dossier files/lib/wine ; ndp48 (MSI) qui réinstalle par-dessus
+        // échoue alors en pleine extraction du cabinet (FDICopy failed / 1603 /
+        // code 67). Matérialiser ces liens en fichiers réels avant l'installation.
+        materialize_dotnet_symlinks(&pfx);
         // passer en Windows 7 le temps de l'installation (comme wemod-launcher)
         let _ = step(&["winecfg", "-v", "win7"]);
         let ndp_s = ndp.to_string_lossy().into_owned();
@@ -377,6 +382,46 @@ fn ensure_prefix_deps(
         flush();
     }
     Ok(())
+}
+
+/// Remplace les liens symboliques de `drive_c/windows/Microsoft.NET` par de
+/// vraies copies de leurs cibles. Proton transforme les fake-dll/fake-exe de
+/// .NET en liens vers `files/lib/wine`, alors qu'un préfixe créé par `wine`
+/// brut les copie : quand ndp48 (MSI) réinstalle par-dessus des liens,
+/// l'extraction du cabinet (`netfx_full.mzz`) échoue (`FDICopy failed`,
+/// MSI 1603, code de sortie 67) sur un préfixe déjà créé par Proton.
+fn materialize_dotnet_symlinks(pfx: &Path) {
+    fn walk(dir: &Path) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let Ok(md) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if md.file_type().is_symlink() {
+                let Ok(target) = std::fs::read_link(&p) else {
+                    continue;
+                };
+                let abs = if target.is_absolute() {
+                    target
+                } else {
+                    p.parent().map(|d| d.join(&target)).unwrap_or(target)
+                };
+                if abs.is_file() {
+                    let _ = std::fs::remove_file(&p);
+                    let _ = std::fs::copy(&abs, &p);
+                }
+            } else if md.file_type().is_dir() {
+                walk(&p);
+            }
+        }
+    }
+    let dir = pfx.join("drive_c/windows/Microsoft.NET");
+    if dir.is_dir() {
+        walk(&dir);
+    }
 }
 
 /// Crée les liens symboliques des polices dans C:\windows\Fonts (ce que fait
