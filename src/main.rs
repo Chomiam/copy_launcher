@@ -15,6 +15,9 @@ fn main() -> Result<()> {
     // 1. Répertoire du programme (déterminé depuis l'exe ou COPY_LAUNCHER_HOME)
     let root = config::AppRoot::detect()?;
     root.ensure_dirs()?;
+    // Session WeMod partagée entre toutes les racines de données : migration
+    // (amorçage) au démarrage — sans effet une fois en place.
+    let _ = wemod::ensure_login_dir(&root);
 
     // 2. Chargement / création de la liste des jeux
     let mut games = config::GameList::load(&root)?;

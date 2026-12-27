@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const VERSION: &str = "1.1.9";
+pub const VERSION: &str = "1.1.10";
 
 /// Dossier de données par défaut : dossier caché du dossier personnel.
 pub const DEFAULT_DIR_NAME: &str = ".copy_launcher";
@@ -66,13 +66,21 @@ struct Settings {
     data_root: Option<PathBuf>,
 }
 
-fn settings_path() -> Option<PathBuf> {
+/// Dossier de configuration de Copy Launcher, hors racine de données :
+/// $XDG_CONFIG_HOME/copy_launcher (défaut ~/.config/copy_launcher).
+/// Contient config.json (préférences) et wemod_login/ (session WeMod
+/// partagée par toutes les racines de données).
+pub fn config_dir() -> Option<PathBuf> {
     let base = std::env::var("XDG_CONFIG_HOME")
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .or_else(|| std::env::var("HOME").ok().map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("copy_launcher").join("config.json"))
+    Some(base.join("copy_launcher"))
+}
+
+fn settings_path() -> Option<PathBuf> {
+    Some(config_dir()?.join("config.json"))
 }
 
 /// Chemin du fichier de préférences (affiché par `--data-root`).

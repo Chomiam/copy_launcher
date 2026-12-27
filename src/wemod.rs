@@ -43,10 +43,19 @@ pub fn uninstall(root: &crate::config::AppRoot) -> Result<()> {
         std::fs::remove_dir_all(&bin)
             .with_context(|| format!("suppression de {}", bin.display()))?;
     }
-    let login = dir.join("login");
-    if login.exists() {
-        std::fs::remove_dir_all(&login)
-            .with_context(|| format!("suppression de {}", login.display()))?;
+    // login : ancien dossier dans la racine (versions précédentes) + dossier
+    // partagé entre toutes les racines (voir login_dir/ensure_login_dir)
+    let mut logins = vec![dir.join("login")];
+    if let Some(central) = login_dir() {
+        if !logins.contains(&central) {
+            logins.push(central);
+        }
+    }
+    for login in logins {
+        if login.exists() {
+            std::fs::remove_dir_all(&login)
+                .with_context(|| format!("suppression de {}", login.display()))?;
+        }
     }
     for name in ["WeMod.nupkg", "wemod.bat"] {
         let _ = std::fs::remove_file(dir.join(name));
@@ -91,11 +100,10 @@ pub fn install(root: &crate::config::AppRoot) -> Result<PathBuf> {
             if !bin.join("WeMod.exe").is_file() {
                 copy_dir(&src, &bin).context("copie de WeMod depuis ~/wemod-launcher")?;
             }
-            // login WeMod centralisé (AppData/Roaming/WeMod)
-            let src_login = base.join("wemod_login");
-            if src_login.is_dir() {
-                let _ = copy_dir(&src_login, &wemod_root(root).join("login"));
-            }
+            // login WeMod : dossier partagé entre toutes les racines de
+            // données (une session ne doit pas être perdue quand on change de
+            // dossier). Amorcé avec la session la plus récente de la machine.
+            let _ = ensure_login_dir(root);
             ensure_dwritecore(&bin);
             return Ok(pick_exe(root));
         }
@@ -162,6 +170,7 @@ pub fn launch_with_game(
     // 3) quand le jeu se ferme, fermer WeMod (comportement du .bat d'origine).
     //    On ne surveille PAS le pid du wrapper proton (il rend la main dès que
     //    le jeu est lancé) mais la présence du processus du jeu dans le préfixe.
+    let launch_gen = next_launch_generation(&prefix_dir);
     let pfx_watch = prefix_dir.clone();
     let exe_watch = game.exe.clone();
     std::thread::spawn(move || {
@@ -178,12 +187,49 @@ pub fn launch_with_game(
                 std::thread::sleep(std::time::Duration::from_millis(1500));
             }
         }
+        // Laisse à WeMod le temps de persister son état (compte/session dans
+        // « Local Storage ») : WeMod n'enregistre son état qu'après ~2 s sans
+        // changement (debounce) et n'écrit rien quand le processus est tué
+        // sans événement « unload ». Sans cette pause, une connexion faite
+        // pendant la partie est perdue au lancement suivant.
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        if !is_latest_launch(&pfx_watch, launch_gen) {
+            // une nouvelle session « WeMod + jeu » a repris la main : ne pas
+            // tuer son WeMod (le thread de l'ancienne session ne doit agir
+            // que sur sa propre session).
+            return;
+        }
         // Ne tue que WeMod (dans CE préfixe) : le jeu peut déjà avoir été arrêté
         // par le bouton « Arrêter » (qui passe par wineserver -k).
         crate::prefix::stop_in_prefix(&pfx_watch, Some("wemod_bin"));
         crate::prefix::stop(wpid);
     });
     Ok((gpid, wpid))
+}
+
+/// Sessions « WeMod + jeu » par préfixe : le thread de surveillance de la
+/// session précédente ne doit pas fermer le WeMod d'une session relancée
+/// entre-temps (l'utilisateur arrête le jeu et relance tout de suite).
+fn launch_generations() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, u64>> {
+    static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, u64>>> =
+        std::sync::OnceLock::new();
+    MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn next_launch_generation(prefix_dir: &Path) -> u64 {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let g = SEQ.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+    if let Ok(mut m) = launch_generations().lock() {
+        m.insert(prefix_dir.to_path_buf(), g);
+    }
+    g
+}
+
+fn is_latest_launch(prefix_dir: &Path, generation: u64) -> bool {
+    launch_generations()
+        .lock()
+        .map(|m| m.get(prefix_dir).copied() == Some(generation))
+        .unwrap_or(true)
 }
 
 /// Vrai si le préfixe doit encore recevoir la préparation .NET/polices/registre
@@ -519,12 +565,121 @@ fn ensure_mscoree(
     Ok(())
 }
 
-/// Symlink du dossier de login WeMod vers un dossier central (comme
+/// Dossier de connexion WeMod PARTAGÉ par toutes les racines de données
+/// (installation ~/.copy_launcher, dist portable copy_launcher-dist/, dossier
+/// personnalisé) : une session WeMod ne doit pas être perdue quand on change
+/// de dossier de données. Situé à côté de config.json, donc hors racine
+/// (comme les préférences). Repli : <racine>/wemod/login.
+pub fn login_dir() -> Option<PathBuf> {
+    crate::config::config_dir().map(|d| d.join("wemod_login"))
+}
+
+fn login_root(root: &crate::config::AppRoot) -> PathBuf {
+    login_dir().unwrap_or_else(|| wemod_root(root).join("login"))
+}
+
+/// Vrai si le dossier contient un état WeMod (base locale ou init.json).
+fn login_has_state(dir: &Path) -> bool {
+    dir.join("Local Storage/leveldb").is_dir() || dir.join("App/init.json").is_file()
+}
+
+/// Fraîcheur d'un dossier de login = dernière écriture de l'état WeMod
+/// (fichiers de « Local Storage/leveldb », à défaut App/init.json).
+fn login_freshness(dir: &Path) -> Option<std::time::SystemTime> {
+    let mut best: Option<std::time::SystemTime> = None;
+    let mut bump = |t: std::time::SystemTime| {
+        if best.map(|b| t > b).unwrap_or(true) {
+            best = Some(t);
+        }
+    };
+    for entry in ["Local Storage/leveldb", "App/init.json"] {
+        let p = dir.join(entry);
+        let Ok(md) = std::fs::metadata(&p) else { continue };
+        if md.is_file() {
+            if let Ok(t) = md.modified() {
+                bump(t);
+            }
+        } else if let Ok(rd) = std::fs::read_dir(&p) {
+            for e in rd.flatten() {
+                if let Ok(t) = e.metadata().and_then(|m| m.modified()) {
+                    bump(t);
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Prépare le dossier de login partagé. S'il n'a pas encore d'état, il est
+/// amorcé avec la session la plus récente trouvée sur la machine : ancien
+/// `<racine>/wemod/login`, autres racines copy_launcher (défaut
+/// ~/.copy_launcher, ~/.local/share/copy_launcher, dossiers copy_launcher*
+/// voisins, ex. ~/Téléchargements/copy_launcher-dist), puis
+/// ~/wemod-launcher/wemod_data/wemod_login. On ne recopie jamais par-dessus
+/// une session existante.
+pub fn ensure_login_dir(root: &crate::config::AppRoot) -> Result<PathBuf> {
+    let central = login_root(root);
+    if login_has_state(&central) {
+        return Ok(central);
+    }
+    let mut cands: Vec<PathBuf> = Vec::new();
+    {
+        let mut add = |p: PathBuf| {
+            if p != central && login_has_state(&p) && !cands.contains(&p) {
+                cands.push(p);
+            }
+        };
+        add(wemod_root(root).join("login"));
+        if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+            add(home.join(".copy_launcher/wemod/login"));
+            add(home.join(".local/share/copy_launcher/wemod/login"));
+            add(home.join("wemod-launcher/wemod_data/wemod_login"));
+            // distributions portables voisines (~/Téléchargements/copy_launcher-dist…)
+            if let Ok(rd) = std::fs::read_dir(&home) {
+                for e in rd.flatten() {
+                    let name = e.file_name().to_string_lossy().to_string();
+                    if name.starts_with('.') || !e.path().is_dir() {
+                        continue;
+                    }
+                    if let Ok(sub) = std::fs::read_dir(e.path()) {
+                        for s in sub.flatten() {
+                            if s.file_name().to_string_lossy().starts_with("copy_launcher") {
+                                add(s.path().join("wemod/login"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    match cands.into_iter().max_by_key(|p| login_freshness(p)) {
+        Some(best) => {
+            if let Some(parent) = central.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            let tmp = central.with_file_name(format!(".wemod_login_tmp_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&tmp);
+            copy_dir(&best, &tmp)
+                .with_context(|| format!("copie de la session WeMod {}", best.display()))?;
+            if central.exists() {
+                let _ = std::fs::remove_dir_all(&central);
+            }
+            std::fs::rename(&tmp, &central)
+                .with_context(|| format!("installation de {}", central.display()))?;
+        }
+        None => {
+            std::fs::create_dir_all(&central)?;
+        }
+    }
+    Ok(central)
+}
+
+/// Symlink du dossier de login WeMod vers le dossier partagé (comme
 /// wemod-launcher : le login est partagé entre tous les jeux) :
-/// pfx/drive_c/users/<u>/AppData/Roaming/WeMod -> <programme>/wemod/login
+/// pfx/drive_c/users/<u>/AppData/Roaming/WeMod -> dossier partagé (login_dir)
 fn ensure_login_link(root: &crate::config::AppRoot, prefix_dir: &Path) -> Result<()> {
     let users = prefix_dir.join("compatdata/pfx/drive_c/users");
-    let central = wemod_root(root).join("login");
+    let central = ensure_login_dir(root).unwrap_or_else(|_| login_root(root));
     std::fs::create_dir_all(&central)?;
     let Ok(rd) = std::fs::read_dir(&users) else {
         return Ok(());
