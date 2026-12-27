@@ -35,15 +35,22 @@ copy_launcher --check-update                   # vérifie s'il existe une nouvel
 
 ## Installation
 
-```sh
-# Solus
-sudo eopkg -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.7/copy_launcher-1.1.7-1-1-x86_64.eopkg
+Solus :
 
-# Debian/Ubuntu
+```sh
+sudo eopkg -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.7/copy_launcher-1.1.7-1-1-x86_64.eopkg
+```
+
+Debian/Ubuntu :
+
+```sh
 curl -fsSL -O https://github.com/papycopy/copy_launcher/releases/download/v1.1.7/copy_launcher_1.1.7-1_amd64.deb
 sudo apt install ./copy_launcher_1.1.7-1_amd64.deb
+```
 
-# Fedora/RHEL/openSUSE
+Fedora/RHEL/openSUSE :
+
+```sh
 sudo dnf -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.7/copy_launcher-1.1.7-1.x86_64.rpm
 ```
 
