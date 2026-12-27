@@ -35,9 +35,17 @@ copy_launcher --check-update                   # vérifie s'il existe une nouvel
 
 ## Installation
 
-- Solus : `sudo eopkg install copy_launcher-1.1.7-1-1-x86_64.eopkg`
-- Debian/Ubuntu : `sudo apt install ./copy_launcher_1.1.7-1_amd64.deb`
-- Fedora/RHEL/openSUSE : `sudo dnf install ./copy_launcher-1.1.7-1.x86_64.rpm`
+```sh
+# Solus
+sudo eopkg -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.7/copy_launcher-1.1.7-1-1-x86_64.eopkg
+
+# Debian/Ubuntu
+curl -fsSL -O https://github.com/papycopy/copy_launcher/releases/download/v1.1.7/copy_launcher_1.1.7-1_amd64.deb
+sudo apt install ./copy_launcher_1.1.7-1_amd64.deb
+
+# Fedora/RHEL/openSUSE
+sudo dnf -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.7/copy_launcher-1.1.7-1.x86_64.rpm
+```
 
 Dépendance : GTK4 (`libgtk-4` sur Solus, `libgtk-4-1` sur Debian, `gtk4` sur Fedora).
 
