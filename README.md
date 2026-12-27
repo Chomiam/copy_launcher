@@ -23,6 +23,11 @@ Lanceur de jeux Windows (`.exe`) pour Linux, en GTK4 (gtk-rs) :
   avec Wine Mono le temps du lancement, et le vrai jeu lancé depuis le même dossier
   (`Control_DX12.exe`…) est suivi correctement (WeMod reste ouvert jusqu'à la fin,
   anti-double lancement fiable) ;
+- **icône ✎ devant chaque jeu** : modifier manuellement le titre du jeu et/ou le
+  chemin de l'exécutable (enregistrés dans `games.json`) ;
+- **purge complète depuis 📁 Données** : supprime toutes les données du lanceur
+  (`games.json`, `prefixes/`, `trainers/`, `wemod/`, `logs/`) après deux
+  confirmations successives, puis relance Copy Launcher ;
 - **dossier de données configurable** : par défaut `~/.copy_launcher` (dossier caché du dossier personnel), déplaçable depuis l'interface.
 
 ## Dossier de données
@@ -61,20 +66,20 @@ copy_launcher --check-update                   # vérifie s'il existe une nouvel
 Solus :
 
 ```sh
-sudo eopkg -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.13/copy_launcher-1.1.13-1-1-x86_64.eopkg
+sudo eopkg -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.14/copy_launcher-1.1.14-1-1-x86_64.eopkg
 ```
 
 Debian/Ubuntu :
 
 ```sh
-curl -fsSL -O https://github.com/papycopy/copy_launcher/releases/download/v1.1.13/copy_launcher_1.1.13-1_amd64.deb
-sudo apt install ./copy_launcher_1.1.13-1_amd64.deb
+curl -fsSL -O https://github.com/papycopy/copy_launcher/releases/download/v1.1.14/copy_launcher_1.1.14-1_amd64.deb
+sudo apt install ./copy_launcher_1.1.14-1_amd64.deb
 ```
 
 Fedora/RHEL/openSUSE :
 
 ```sh
-sudo dnf -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.13/copy_launcher-1.1.13-1.x86_64.rpm
+sudo dnf -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.14/copy_launcher-1.1.14-1.x86_64.rpm
 ```
 
 Dépendance : GTK4 (`libgtk-4` sur Solus, `libgtk-4-1` sur Debian, `gtk4` sur Fedora).

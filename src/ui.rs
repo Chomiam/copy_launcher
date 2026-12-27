@@ -728,6 +728,27 @@ Redémarre Copy Launcher pour utiliser le nouveau dossier."
     btns.append(&close_btn);
     content.append(&btns);
 
+    // ---------- réinitialisation complète : purge des données + relance ------
+    let purge_sep = gtk4::Separator::new(Orientation::Horizontal);
+    content.append(&purge_sep);
+    let purge_btn = Button::with_label("🧹 Purger toutes les données et relancer Copy Launcher…");
+    purge_btn.add_css_class("destructive-action");
+    purge_btn.set_halign(gtk4::Align::Start);
+    purge_btn.set_tooltip_text(Some(
+        "Supprime la liste des jeux, les préfixes Proton/Wine, les trainers, WeMod et les logs, \
+puis relance Copy Launcher (deux confirmations demandées)",
+    ));
+    purge_btn.connect_clicked({
+        let parent_c = parent.clone();
+        let win_c = win.clone();
+        let root_c = root.clone();
+        let status_c = status.clone();
+        move |_| {
+            open_purge_confirm1(&parent_c, &win_c, &root_c, &status_c);
+        }
+    });
+    content.append(&purge_btn);
+
     close_btn.connect_clicked({
         let w = win.clone();
         move |_| {
@@ -813,6 +834,259 @@ Redémarre Copy Launcher pour utiliser le nouveau dossier."
 
     win.set_child(Some(&content));
     win.present();
+}
+
+// ============================================================================
+// Purge complète des données (bouton de la fenêtre « Dossier de données ») :
+// deux fenêtres de confirmation successives, puis suppression des données
+// (games.json, prefixes/, trainers/, wemod/, logs/) et relance du lanceur.
+// ============================================================================
+fn purge_data_entries() -> &'static str {
+    "• la liste des jeux (games.json)\n\
+     • les préfixes Proton/Wine de chaque jeu (prefixes/)\n\
+     • les trainers FLiNG (trainers/)\n\
+     • WeMod installé et ses fichiers (wemod/)\n\
+     • les journaux de lancement (logs/)"
+}
+
+/// Première confirmation : liste ce qui va être supprimé.
+fn open_purge_confirm1(
+    parent: &ApplicationWindow,
+    data_win: &Window,
+    root: &crate::config::AppRoot,
+    status: &Label,
+) {
+    let dlg = Window::new();
+    dlg.set_title(Some("Réinitialiser Copy Launcher"));
+    dlg.set_transient_for(Some(data_win));
+    dlg.set_modal(true);
+    dlg.set_default_size(560, -1);
+    dlg.set_resizable(false);
+
+    let content = GtkBox::new(Orientation::Vertical, 12);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+
+    let head = Label::new(Some("⚠ Réinitialiser Copy Launcher ?"));
+    head.set_xalign(0.0);
+    head.add_css_class("title-3");
+    content.append(&head);
+
+    let msg = Label::new(Some(&format!(
+        "Cette opération va supprimer TOUTES les données de Copy Launcher dans :\n{}\n\n{}\n\n\
+Les jeux installés (Steam, Heroic, Faugus…) ne sont pas touchés, et le programme \
+(bin/) ainsi que LISEZMO.txt du dossier sont conservés.\n\n\
+Copy Launcher sera relancé automatiquement à la fin.\n\nContinuer ?",
+        root.0.display(),
+        purge_data_entries()
+    )));
+    msg.set_wrap(true);
+    msg.set_xalign(0.0);
+    content.append(&msg);
+
+    let hbar = GtkBox::new(Orientation::Horizontal, 8);
+    let cancel_btn = Button::with_label("Annuler");
+    let spacer = Label::default();
+    spacer.set_hexpand(true);
+    let next_btn = Button::with_label("Continuer…");
+    next_btn.add_css_class("destructive-action");
+    hbar.append(&cancel_btn);
+    hbar.append(&spacer);
+    hbar.append(&next_btn);
+    content.append(&hbar);
+
+    cancel_btn.connect_clicked({
+        let d = dlg.clone();
+        move |_| {
+            d.close();
+        }
+    });
+    next_btn.connect_clicked({
+        let d = dlg.clone();
+        let p = parent.clone();
+        let dw = data_win.clone();
+        let r = root.clone();
+        let st = status.clone();
+        move |_| {
+            d.close();
+            open_purge_confirm2(&p, &dw, &r, &st);
+        }
+    });
+
+    dlg.set_child(Some(&content));
+    dlg.present();
+}
+
+/// Deuxième confirmation : suppression définitive et relance.
+fn open_purge_confirm2(
+    parent: &ApplicationWindow,
+    data_win: &Window,
+    root: &crate::config::AppRoot,
+    status: &Label,
+) {
+    let dlg = Window::new();
+    dlg.set_title(Some("Dernière confirmation"));
+    dlg.set_transient_for(Some(data_win));
+    dlg.set_modal(true);
+    dlg.set_default_size(560, -1);
+    dlg.set_resizable(false);
+
+    let content = GtkBox::new(Orientation::Vertical, 12);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+
+    let head = Label::new(Some("Dernière confirmation"));
+    head.set_xalign(0.0);
+    head.add_css_class("title-3");
+    content.append(&head);
+
+    let msg = Label::new(Some(&format!(
+        "Toutes ces données vont être supprimées DÉFINITIVEMENT de :\n{}\n\n{}\n\n\
+Cette action est irréversible. Les processus en cours dans les préfixes des jeux \
+seront arrêtés avant la suppression.\n\n\
+Supprimer définitivement et relancer Copy Launcher ?",
+        root.0.display(),
+        purge_data_entries()
+    )));
+    msg.set_wrap(true);
+    msg.set_xalign(0.0);
+    content.append(&msg);
+
+    let result = Label::default();
+    result.set_wrap(true);
+    result.set_xalign(0.0);
+    content.append(&result);
+
+    let hbar = GtkBox::new(Orientation::Horizontal, 8);
+    let cancel_btn = Button::with_label("Annuler");
+    let spacer = Label::default();
+    spacer.set_hexpand(true);
+    let purge_btn = Button::with_label("Oui, supprimer et relancer");
+    purge_btn.add_css_class("destructive-action");
+    hbar.append(&cancel_btn);
+    hbar.append(&spacer);
+    hbar.append(&purge_btn);
+    content.append(&hbar);
+
+    cancel_btn.connect_clicked({
+        let d = dlg.clone();
+        move |_| {
+            d.close();
+        }
+    });
+
+    purge_btn.connect_clicked({
+        let root_c = root.clone();
+        let st = status.clone();
+        let res = result.clone();
+        let ab = purge_btn.clone();
+        let cb = cancel_btn.clone();
+        let d = dlg.clone();
+        let dw = data_win.clone();
+        let p = parent.clone();
+        move |_| {
+            ab.set_sensitive(false);
+            cb.set_sensitive(false);
+            res.set_label("Suppression des données en cours…");
+            let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<String>, String>>();
+            let r = root_c.clone();
+            std::thread::spawn(move || {
+                // arrête les processus en cours dans les préfixes avant de les supprimer
+                if let Ok(gl) = crate::config::GameList::load(&r) {
+                    for g in &gl.games {
+                        let pfx = r.game_prefix(&g.exe);
+                        if pfx.exists() {
+                            crate::prefix::stop_prefix(
+                                &pfx,
+                                g.proton.as_deref().map(std::path::Path::new),
+                            );
+                        }
+                    }
+                }
+                let out = r.purge_data().map_err(|e| format!("{e:#}"));
+                let _ = tx.send(out);
+            });
+            let rx = Rc::new(RefCell::new(rx));
+            let res2 = result.clone();
+            let ab2 = ab.clone();
+            let st2b = st.clone();
+            let dw2 = dw.clone();
+            let d2 = d.clone();
+            let app_opt = p.application();
+            gtk4::glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
+                use std::sync::mpsc::TryRecvError;
+                match rx.borrow_mut().try_recv() {
+                    Ok(Ok(removed)) => {
+                        let msg = if removed.is_empty() {
+                            "Aucune donnée à supprimer — relance de Copy Launcher…".to_string()
+                        } else {
+                            format!(
+                                "Données supprimées ({}) — relance de Copy Launcher…",
+                                removed.join(", ")
+                            )
+                        };
+                        res2.set_label(&msg);
+                        st2b.set_label(&msg);
+                        match spawn_relaunch() {
+                            Ok(()) => {
+                                d2.close();
+                                dw2.close();
+                                match app_opt.clone() {
+                                    Some(app) => {
+                                        gtk4::glib::timeout_add_local(
+                                            std::time::Duration::from_millis(300),
+                                            move || {
+                                                app.quit();
+                                                gtk4::glib::ControlFlow::Break
+                                            },
+                                        );
+                                    }
+                                    None => std::process::exit(0),
+                                }
+                            }
+                            Err(e) => {
+                                res2.set_label(&format!("{msg}\n{e}"));
+                                ab2.set_sensitive(true);
+                            }
+                        }
+                        gtk4::glib::ControlFlow::Break
+                    }
+                    Ok(Err(e)) => {
+                        res2.set_label(&format!("Échec : {e}"));
+                        ab2.set_sensitive(true);
+                        gtk4::glib::ControlFlow::Break
+                    }
+                    Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+                    Err(_) => gtk4::glib::ControlFlow::Break,
+                }
+            });
+        }
+    });
+
+    dlg.set_child(Some(&content));
+    dlg.present();
+}
+
+/// Relance le lanceur après la purge : un shell attend la fin de CE processus
+/// (pour libérer le verrou d'instance unique) puis exécute le même binaire.
+fn spawn_relaunch() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("binaire introuvable : {e}"))?;
+    let pid = std::process::id();
+    let quoted = format!("'{}'", exe.to_string_lossy().replace('\'', "'\\''"));
+    let script = format!("while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; exec {quoted}");
+    std::process::Command::new("sh")
+        .arg("-c")
+        .arg(script)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("relance impossible : {e}"))
 }
 
 /// Ajoute un jeu : persistance + téléchargement du trainer FLiNG.
@@ -902,6 +1176,27 @@ fn game_row(
     let row = GtkBox::new(Orientation::Horizontal, 10);
     row.set_margin_top(8);
     row.set_margin_bottom(8);
+
+    // ---------- icône « modifier » devant l'entrée du jeu ----------
+    let edit_btn = Button::default();
+    edit_btn.set_child(Some(&Image::from_icon_name("document-edit-symbolic")));
+    edit_btn.set_valign(gtk4::Align::Center);
+    edit_btn.add_css_class("flat");
+    edit_btn.set_tooltip_text(Some(
+        "Modifier le titre du jeu et/ou le chemin de l'exécutable",
+    ));
+    edit_btn.connect_clicked({
+        let r = root.clone();
+        let g = game.clone();
+        let g2 = games.clone();
+        let l2 = list.clone();
+        let st = status.clone();
+        let rw = rows.clone();
+        let rn = running.clone();
+        move |_| {
+            open_edit_game_window(&r, &g, &g2, &l2, &st, &rw, &rn);
+        }
+    });
 
     let vbox = GtkBox::new(Orientation::Vertical, 2);
     let name = Label::new(Some(&game.name));
@@ -1321,6 +1616,7 @@ fn game_row(
         close_popover_on_click(b, &options_pop);
     }
 
+    row.append(&edit_btn);
     row.append(&vbox);
     if let Some(tb) = &trainer_box {
         row.append(tb);
@@ -1736,6 +2032,208 @@ fn open_launch_options_window(
     hbar.append(&save_btn);
     hbar.append(&close_btn);
     content.append(&hbar);
+
+    win.set_child(Some(&content));
+    win.present();
+}
+
+// ============================================================================
+// Fenêtre « Modifier le jeu » : titre manuel et/ou chemin de l'exécutable.
+// Enregistrés dans games.json (champs name et exe). Le préfixe et le dossier
+// du trainer étant dérivés du nom du fichier .exe, changer l'exe change de
+// préfixe (avertissement affiché dans la fenêtre).
+// ============================================================================
+/// Développe un « ~ » initial (dossier personnel) dans un chemin saisi.
+fn expand_user_path(s: &str) -> PathBuf {
+    let s = s.trim();
+    if s == "~" {
+        return PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    }
+    if let Some(rest) = s.strip_prefix("~/") {
+        return PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(rest);
+    }
+    PathBuf::from(s)
+}
+
+fn open_edit_game_window(
+    root: &crate::config::AppRoot,
+    game: &crate::config::Game,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    list: &ListBox,
+    status: &Label,
+    rows: &Rows,
+    running: &Running,
+) {
+    let win = Window::new();
+    win.set_title(Some(&format!("Modifier le jeu — {}", game.name)));
+    win.set_default_size(620, -1);
+
+    let content = GtkBox::new(Orientation::Vertical, 10);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+
+    let head = Label::new(Some(&format!(
+        "Modifier le titre et/ou l'exécutable de « {} » :",
+        game.name
+    )));
+    head.set_wrap(true);
+    head.set_xalign(0.0);
+    content.append(&head);
+
+    let name_lbl = Label::new(Some("Titre du jeu"));
+    name_lbl.set_xalign(0.0);
+    let name_entry = Entry::new();
+    name_entry.set_text(&game.name);
+    name_entry.set_hexpand(true);
+    name_entry.set_placeholder_text(Some("Nom affiché du jeu"));
+    name_entry.set_tooltip_text(Some("Nom affiché dans la liste des jeux"));
+    content.append(&name_lbl);
+    content.append(&name_entry);
+
+    let exe_lbl = Label::new(Some("Chemin de l'exécutable (.exe)"));
+    exe_lbl.set_xalign(0.0);
+    let exe_row = GtkBox::new(Orientation::Horizontal, 8);
+    let exe_entry = Entry::new();
+    exe_entry.set_text(&game.exe.display().to_string());
+    exe_entry.set_hexpand(true);
+    exe_entry.set_placeholder_text(Some("/chemin/vers/jeu.exe"));
+    exe_entry.set_tooltip_text(Some("Chemin complet du fichier .exe du jeu (~ accepté)"));
+    let browse_btn = Button::with_label("Parcourir…");
+    exe_row.append(&exe_entry);
+    exe_row.append(&browse_btn);
+    content.append(&exe_lbl);
+    content.append(&exe_row);
+
+    browse_btn.connect_clicked({
+        let e2 = exe_entry.clone();
+        move |_| {
+            let e3 = e2.clone();
+            let fdlg = FileDialog::new();
+            fdlg.set_title("Sélectionner le fichier du jeu (.exe)");
+            fdlg.set_default_filter(exe_filter().as_ref());
+            fdlg.open(
+                Option::<&gtk4::Window>::None,
+                Option::<&gtk4::gio::Cancellable>::None,
+                move |res| {
+                    if let Ok(file) = res {
+                        if let Some(p) = file.path() {
+                            e3.set_text(&p.display().to_string());
+                        }
+                    }
+                },
+            );
+        }
+    });
+
+    let info = Label::new(Some(
+        "Le préfixe Proton/Wine et le dossier du trainer sont dérivés du nom du \
+fichier .exe : changer pour un autre fichier .exe donne donc un nouveau préfixe \
+(les données de l'ancien préfixe sont conservées dans prefixes/).",
+    ));
+    info.set_wrap(true);
+    info.set_xalign(0.0);
+    info.add_css_class("dim-label");
+    content.append(&info);
+
+    let result = Label::default();
+    result.set_wrap(true);
+    result.set_xalign(0.0);
+    result.set_hexpand(true);
+    content.append(&result);
+
+    let hbar = GtkBox::new(Orientation::Horizontal, 8);
+    let save_btn = Button::with_label("💾 Enregistrer");
+    save_btn.add_css_class("suggested-action");
+    let close_btn = Button::with_label("Fermer");
+    hbar.append(&save_btn);
+    hbar.append(&close_btn);
+    content.append(&hbar);
+
+    save_btn.connect_clicked({
+        let ne = name_entry.clone();
+        let ee = exe_entry.clone();
+        let g2 = games.clone();
+        let old_exe = game.exe.clone();
+        let r = root.clone();
+        let st = status.clone();
+        let l2 = list.clone();
+        let rw = rows.clone();
+        let rn = running.clone();
+        let res = result.clone();
+        let w = win.clone();
+        move |_| {
+            let new_name = ne.text().trim().to_string();
+            if new_name.is_empty() {
+                res.set_label("Le titre ne peut pas être vide.");
+                return;
+            }
+            let typed = ee.text();
+            if typed.trim().is_empty() {
+                res.set_label("Le chemin de l'exécutable ne peut pas être vide.");
+                return;
+            }
+            let new_exe = expand_user_path(&typed);
+            let ext_ok = new_exe
+                .extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .as_deref()
+                == Some("exe");
+            if !ext_ok {
+                res.set_label("Le chemin doit pointer vers un fichier .exe.");
+                return;
+            }
+            if !new_exe.is_file() {
+                res.set_label(&format!("Fichier introuvable : {}", new_exe.display()));
+                return;
+            }
+            let new_exe = new_exe.canonicalize().unwrap_or(new_exe);
+            let msg;
+            {
+                let mut gb = g2.borrow_mut();
+                let Some(pos) = gb.games.iter().position(|x| x.exe == old_exe) else {
+                    res.set_label("Ce jeu n'est plus dans la liste.");
+                    return;
+                };
+                if new_exe != old_exe {
+                    if let Some(other) = gb
+                        .games
+                        .iter()
+                        .enumerate()
+                        .find(|(i, x)| *i != pos && x.exe == new_exe)
+                        .map(|(_, x)| x)
+                    {
+                        res.set_label(&format!(
+                            "Un autre jeu utilise déjà ce chemin (« {} »).",
+                            other.name
+                        ));
+                        return;
+                    }
+                }
+                let old_name = gb.games[pos].name.clone();
+                gb.games[pos].name = new_name.clone();
+                gb.games[pos].exe = new_exe.clone();
+                if let Err(e) = gb.save(&r) {
+                    gb.games[pos].name = old_name;
+                    gb.games[pos].exe = old_exe.clone();
+                    res.set_label(&format!("Erreur d'enregistrement : {e}"));
+                    return;
+                }
+                msg = format!("Jeu modifié : « {} » — {}", new_name, new_exe.display());
+            }
+            st.set_label(&msg);
+            refresh(&l2, &g2, &r, &st, &rw, &rn);
+            w.close();
+        }
+    });
+
+    close_btn.connect_clicked({
+        let w = win.clone();
+        move |_| {
+            w.close();
+        }
+    });
 
     win.set_child(Some(&content));
     win.present();

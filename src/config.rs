@@ -167,6 +167,37 @@ impl AppRoot {
         Ok(AppRoot(default_dir))
     }
 
+    /// Purge toutes les données du lanceur dans ce dossier : liste des jeux
+    /// (games.json), préfixes Proton/Wine (prefixes/), trainers (trainers/),
+    /// WeMod (wemod/) et journaux de lancement (logs/). Le programme (bin/) et
+    /// les fichiers annexes (LISEZMO.txt…) sont conservés. Retourne les noms
+    /// des entrées supprimées.
+    pub fn purge_data(&self) -> Result<Vec<String>> {
+        const DATA_ENTRIES: [&str; 5] = ["games.json", "prefixes", "trainers", "wemod", "logs"];
+        let exe = std::env::current_exe()
+            .ok()
+            .and_then(|e| e.canonicalize().ok());
+        let mut removed = Vec::new();
+        for name in DATA_ENTRIES {
+            let p = self.0.join(name);
+            if p.symlink_metadata().is_err() {
+                continue;
+            }
+            if let Some(exe) = &exe {
+                if exe.starts_with(&p) {
+                    anyhow::bail!(
+                        "refus de supprimer {} : le programme s'y trouve",
+                        p.display()
+                    );
+                }
+            }
+            remove_tree(&p).with_context(|| format!("suppression de {}", p.display()))?;
+            removed.push(name.to_string());
+        }
+        self.ensure_dirs()?;
+        Ok(removed)
+    }
+
     /// Change le dossier de données : enregistre le choix (persistant, effet au
     /// prochain lancement) et, si `move_data`, déplace tout le contenu de
     /// l'ancien dossier (games.json, prefixes/, trainers/, wemod/, bin/,
