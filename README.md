@@ -83,3 +83,7 @@ sans `dpkg-deb` ; le `.rpm` sans `rpmbuild`). Le binaire doit être compilé ava
 ## Licence
 
 GPL-3.0-or-later (voir `LICENSE`).
+
+## remerciements
+
+un grand merci a linuxon (julien638) pour sa contribution 
