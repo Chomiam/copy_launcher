@@ -184,6 +184,53 @@ pub fn find_wine() -> Option<PathBuf> {
     None
 }
 
+/// Jeu Steam ? Fichier `steam_appid.txt` à côté de l'exe, ou chemin sous
+/// `steamapps/` (bibliothèque Steam).
+pub fn is_steam_game(exe: &Path) -> bool {
+    if let Some(dir) = exe.parent() {
+        if dir.join("steam_appid.txt").is_file() {
+            return true;
+        }
+    }
+    exe.to_string_lossy().contains("/steamapps/")
+}
+
+/// AppID du jeu (fichier `steam_appid.txt` à côté de l'exe), s'il existe.
+pub fn steam_appid(exe: &Path) -> Option<String> {
+    let txt = std::fs::read_to_string(exe.parent()?.join("steam_appid.txt")).ok()?;
+    let id = txt.trim().to_string();
+    if id.is_empty() {
+        None
+    } else {
+        Some(id)
+    }
+}
+
+/// Le client Steam (natif Linux) est-il lancé ? Processus `steam` ou
+/// `steamwebhelper` dans /proc. Le `steam.exe` de Proton (wine) ne compte pas :
+/// son `comm` est « steam.exe », pas « steam ». Un jeu Steam lancé sans le
+/// client peut se figer avant le menu principal (l'init SteamAPI attend le
+/// client — vérifié sur Control).
+pub fn steam_client_running() -> bool {
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return false;
+    };
+    for entry in rd.flatten() {
+        let pid = entry.file_name();
+        let pid = pid.to_string_lossy();
+        if !pid.bytes().all(|b| b.is_ascii_digit()) {
+            continue;
+        }
+        if let Ok(comm) = std::fs::read_to_string(format!("/proc/{}/comm", pid)) {
+            let comm = comm.trim();
+            if comm == "steam" || comm == "steamwebhelper" {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Crée le préfixe d'un jeu (wine ou proton) sous root/prefixes/<jeu>/
 pub fn create_prefix(prefix_dir: &Path, _exe: &Path) -> Result<()> {
     std::fs::create_dir_all(prefix_dir)?;

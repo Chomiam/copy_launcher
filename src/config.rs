@@ -32,6 +32,48 @@ impl AppRoot {
         let name = slug(&exe.file_stem().unwrap_or_default().to_string_lossy());
         self.prefixes().join(name)
     }
+    /// Renomme les dossiers dérivés de l'ancien exe (préfixe, trainers, log)
+    /// vers ceux du nouveau exe : changer d'exécutable pour un même jeu
+    /// (Control.exe → Control_DX11.exe) ne doit pas orpheliner les
+    /// sauvegardes et les trainers. Les cibles déjà existantes ne sont pas
+    /// écrasées (les deux dossiers sont alors conservés). Retourne le détail
+    /// des renommages effectués (vide si rien à faire).
+    pub fn rename_game_data(&self, old_exe: &Path, new_exe: &Path) -> Vec<String> {
+        let mut done = Vec::new();
+        let old_name = slug(&old_exe.file_stem().unwrap_or_default().to_string_lossy());
+        let new_name = slug(&new_exe.file_stem().unwrap_or_default().to_string_lossy());
+        if old_name.is_empty() || old_name == new_name {
+            return done;
+        }
+        let moves = [
+            (
+                self.prefixes().join(&old_name),
+                self.prefixes().join(&new_name),
+                "préfixe",
+            ),
+            (
+                self.0.join("trainers").join(&old_name),
+                self.0.join("trainers").join(&new_name),
+                "trainers",
+            ),
+            (
+                self.logs_dir().join(format!("{old_name}.log")),
+                self.logs_dir().join(format!("{new_name}.log")),
+                "log",
+            ),
+        ];
+        for (src, dst, label) in moves {
+            if !src.exists() || dst.exists() {
+                continue; // source absente ou cible déjà prise : on ne touche à rien
+            }
+            match move_entry(&src, &dst) {
+                Ok(()) => done.push(format!("{label} {old_name} → {new_name}")),
+                Err(e) => done.push(format!("{label} {old_name} → {new_name} : échec ({e})")),
+            }
+        }
+        done
+    }
+
     pub fn ensure_dirs(&self) -> Result<()> {
         std::fs::create_dir_all(self.0.join("prefixes"))
             .context("création du dossier prefixes/")?;
@@ -430,5 +472,84 @@ impl GameList {
     pub fn upsert(&mut self, exe: &Path, root: &AppRoot) -> Result<()> {
         self.ensure_game(exe)?;
         self.save(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> AppRoot {
+        let dir = std::env::temp_dir().join(format!(
+            "cl_rename_test_{}_{:?}",
+            tag,
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        AppRoot(dir)
+    }
+
+    /// Changer d'exe (Control.exe → Control_DX11.exe) renomme préfixe,
+    /// trainers et log en conservant leur contenu.
+    #[test]
+    fn rename_game_data_moves_prefix_trainers_log() {
+        let root = temp_root("move");
+        std::fs::create_dir_all(root.prefixes().join("Control")).unwrap();
+        std::fs::create_dir_all(root.0.join("trainers").join("Control")).unwrap();
+        std::fs::create_dir_all(root.logs_dir()).unwrap();
+        std::fs::write(
+            root.prefixes().join("Control").join("marker.txt"),
+            b"save",
+        )
+        .unwrap();
+        std::fs::write(root.0.join("trainers").join("Control").join("t.exe"), b"t").unwrap();
+        std::fs::write(root.logs_dir().join("Control.log"), b"log").unwrap();
+        let done = root.rename_game_data(
+            Path::new("/games/Control.exe"),
+            Path::new("/games/Control_DX11.exe"),
+        );
+        assert_eq!(done.len(), 3, "{:?}", done);
+        assert!(root
+            .prefixes()
+            .join("Control_DX11")
+            .join("marker.txt")
+            .is_file());
+        assert!(root.0.join("trainers").join("Control_DX11").join("t.exe").is_file());
+        assert!(root.logs_dir().join("Control_DX11.log").is_file());
+        assert!(!root.prefixes().join("Control").exists());
+        assert!(!root.0.join("trainers").join("Control").exists());
+        std::fs::remove_dir_all(&root.0).ok();
+    }
+
+    /// Cible déjà existante : les deux dossiers sont conservés, rien n'écrasé.
+    #[test]
+    fn rename_game_data_keeps_existing_target() {
+        let root = temp_root("keep");
+        std::fs::create_dir_all(root.prefixes().join("Control")).unwrap();
+        std::fs::create_dir_all(root.prefixes().join("Control_DX11")).unwrap();
+        std::fs::write(root.prefixes().join("Control").join("a.txt"), b"a").unwrap();
+        std::fs::write(root.prefixes().join("Control_DX11").join("b.txt"), b"b").unwrap();
+        let done = root.rename_game_data(
+            Path::new("/g/Control.exe"),
+            Path::new("/g/Control_DX11.exe"),
+        );
+        assert!(done.is_empty(), "{:?}", done);
+        assert!(root.prefixes().join("Control").join("a.txt").is_file());
+        assert!(root.prefixes().join("Control_DX11").join("b.txt").is_file());
+        std::fs::remove_dir_all(&root.0).ok();
+    }
+
+    /// Même slug (ou exe vide) : aucun renommage.
+    #[test]
+    fn rename_game_data_same_slug_noop() {
+        let root = temp_root("noop");
+        std::fs::create_dir_all(root.prefixes().join("Control")).unwrap();
+        let done = root.rename_game_data(
+            Path::new("/g/Control.exe"),
+            Path::new("/other/Control.exe"),
+        );
+        assert!(done.is_empty(), "{:?}", done);
+        assert!(root.prefixes().join("Control").is_dir());
+        std::fs::remove_dir_all(&root.0).ok();
     }
 }

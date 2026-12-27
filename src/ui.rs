@@ -1349,39 +1349,7 @@ fn game_row(
         let tc = trainer_combo.clone();
         let trs = trainers.clone();
         move |_| {
-            // Proton choisi dans le menu : persistance dans games.json
-            let sel_proton = {
-                let i = pc.selected();
-                if i == 0 { None } else { pp.get(i as usize - 1).cloned() }
-            };
-            let mut g = g0.clone();
-            g.proton = sel_proton.map(|p| p.to_string_lossy().into_owned());
-            {
-                let mut gb = g2.borrow_mut();
-                if let Some(gm) = gb.games.iter_mut().find(|x| x.exe == g.exe) {
-                    gm.proton = g.proton.clone();
-                }
-                let _ = gb.save(&r);
-            }
-            match crate::prefix::launch(&r, &g) {
-                Ok(pid) => {
-                    let sel = tc.as_ref()
-                        .and_then(|c| trs.get(c.selected() as usize))
-                        .cloned();
-                    let tr = crate::trainer::spawn_trainer(&r, &g, sel.as_deref());
-                    rn.borrow_mut()
-                        .insert(g.exe.to_string_lossy().into_owned(), (pid, tr));
-                    let msg = match tr {
-                        Some(tpid) => format!(
-                            "« {} » lancé (pid {}) — trainer aussi (pid {})",
-                            g.name, pid, tpid
-                        ),
-                        None => format!("« {} » lancé (pid {})", g.name, pid),
-                    };
-                    st.set_label(&msg);
-                }
-                Err(e) => st.set_label(&format!("Lancement : {}", e)),
-            }
+            prelaunch(&r, &g0, &st, &g2, &rn, &tc, &trs, &pp, &pc, false);
         }
     });
 
@@ -1429,83 +1397,7 @@ fn game_row(
         let pp = proton_paths.clone();
         let pc = proton_combo.clone();
         move |_| {
-            let sel_proton = {
-                let i = pc.selected();
-                if i == 0 { None } else { pp.get(i as usize - 1).cloned() }
-            };
-            let mut g = g0.clone();
-            g.proton = sel_proton.map(|p| p.to_string_lossy().into_owned());
-            {
-                let mut gb = g2.borrow_mut();
-                if let Some(gm) = gb.games.iter_mut().find(|x| x.exe == g.exe) {
-                    gm.proton = g.proton.clone();
-                }
-                let _ = gb.save(&r);
-            }
-            // lancement en tâche de fond (WeMod démarre 3 s avant le jeu)
-            // Premier lancement (préfixe à préparer : .NET 4.8, polices…) :
-            // barre d'activité indéterminée pour montrer que ça travaille.
-            let first_setup = crate::wemod::needs_first_setup(&r, &g);
-            let busy = if first_setup {
-                Some(BusyWin::show(
-                    "Lancement de WeMod",
-                    &format!(
-                        "Premier lancement de WeMod + « {} » : préparation du préfixe \
-(.NET 4.8, polices, registre)… cela peut prendre plusieurs minutes.",
-                        g.name
-                    ),
-                ))
-            } else {
-                None
-            };
-            let (tx, rx) = std::sync::mpsc::channel::<Result<(u32, u32), String>>();
-            let r2 = r.clone();
-            let g2c = g.clone();
-            std::thread::spawn(move || {
-                let res = crate::wemod::launch_with_game(
-                    &r2,
-                    &g2c,
-                    g2c.proton.as_deref().map(std::path::Path::new),
-                )
-                .map_err(|e| format!("{e:#}"));
-                let _ = tx.send(res);
-            });
-            st.set_label(&format!(
-                "Lancement de WeMod + « {} »… (1ʳᵉ fois : installation de .NET dans le préfixe, plusieurs minutes)",
-                g.name
-            ));
-            let rx = Rc::new(RefCell::new(rx));
-            let st2 = st.clone();
-            let rn2 = rn.clone();
-            let key = g.exe.to_string_lossy().into_owned();
-            let gname = g.name.clone();
-            gtk4::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
-                use std::sync::mpsc::TryRecvError;
-                match rx.borrow_mut().try_recv() {
-                    Ok(Ok((gpid, wpid))) => {
-                        if let Some(b) = &busy {
-                            b.close();
-                        }
-                        rn2.borrow_mut().insert(key.clone(), (gpid, Some(wpid)));
-                        st2.set_label(&format!("WeMod + « {} » lancés (pid {})", gname, gpid));
-                        gtk4::glib::ControlFlow::Break
-                    }
-                    Ok(Err(e)) => {
-                        if let Some(b) = &busy {
-                            b.close();
-                        }
-                        st2.set_label(&format!("WeMod : {}", e));
-                        gtk4::glib::ControlFlow::Break
-                    }
-                    Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
-                    Err(_) => {
-                        if let Some(b) = &busy {
-                            b.close();
-                        }
-                        gtk4::glib::ControlFlow::Break
-                    }
-                }
-            });
+            prelaunch(&r, &g0, &st, &g2, &rn, &None, &[], &pp, &pc, true);
         }
     });
 
@@ -2055,6 +1947,412 @@ fn expand_user_path(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
+// ------------------------------------------------- pré-vol au lancement --
+
+/// Pré-vol au lancement (boutons « Lancer » et « WeMod ») : lecture du menu
+/// Proton, puis (1) si le Proton a changé et qu'un préfixe existe, proposition
+/// de le nettoyer (chaque version « upgrade » le préfixe sur place et peut le
+/// corrompre — « Prefix has an invalid version?! ») ; (2) si le jeu est un jeu
+/// Steam sans client Steam lancé, avertissement du risque de blocage avant le
+/// menu principal. Puis lancement effectif (normal ou WeMod).
+#[allow(clippy::too_many_arguments)]
+fn prelaunch(
+    root: &crate::config::AppRoot,
+    game0: &crate::config::Game,
+    status: &Label,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    running: &Running,
+    trainer_combo: &Option<DropDown>,
+    trainers: &[PathBuf],
+    proton_paths: &[PathBuf],
+    proton_combo: &DropDown,
+    we_mod: bool,
+) {
+    let sel_proton = {
+        let i = proton_combo.selected();
+        if i == 0 {
+            None
+        } else {
+            proton_paths.get(i as usize - 1).cloned()
+        }
+    };
+    let mut g = game0.clone();
+    g.proton = sel_proton.map(|p| p.to_string_lossy().into_owned());
+    let saved_proton = games
+        .borrow()
+        .games
+        .iter()
+        .find(|x| x.exe == g.exe)
+        .and_then(|x| x.proton.clone());
+    // (1) Version Proton changée + préfixe existant → proposer de le nettoyer.
+    let prefix_dir = root.game_prefix(&g.exe);
+    if saved_proton != g.proton
+        && prefix_dir.exists()
+        && !crate::prefix::game_process_running(&prefix_dir, &g.exe)
+    {
+        let label_of = |s: Option<&String>| -> String {
+            match s {
+                Some(p) => std::path::Path::new(p)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.clone()),
+                None => "auto (détection)".to_string(),
+            }
+        };
+        let saved_idx = saved_proton
+            .as_deref()
+            .and_then(|s| proton_paths.iter().position(|p| p.to_string_lossy() == s))
+            .map(|i| i as u32 + 1)
+            .unwrap_or(0);
+        let r = root.clone();
+        let g3 = g.clone();
+        let st = status.clone();
+        let g2 = games.clone();
+        let rn = running.clone();
+        let tc = trainer_combo.clone();
+        let trs = trainers.to_vec();
+        let pc = proton_combo.clone();
+        let pdir_arg = prefix_dir.clone();
+        open_proton_clean_confirm(
+            &g.name,
+            &pdir_arg,
+            &label_of(saved_proton.as_ref()),
+            &label_of(g.proton.as_ref()),
+            move || {
+                let _ = std::fs::remove_dir_all(&prefix_dir);
+                st.set_label(&format!(
+                    "Préfixe « {} » nettoyé (changement de Proton) — il sera recréé au lancement.",
+                    g3.name
+                ));
+                steam_gate_then_launch(&r, &g3, &st, &g2, &rn, &tc, &trs, we_mod);
+            },
+            move || {
+                // annulé : le menu Proton revient à la version enregistrée
+                pc.set_selected(saved_idx);
+            },
+        );
+        return;
+    }
+    // (2) Jeu Steam sans client lancé → avertissement, puis lancement.
+    steam_gate_then_launch(
+        root, &g, status, games, running, trainer_combo, trainers, we_mod,
+    );
+}
+
+/// Jeu Steam sans client Steam lancé → avertissement (risque de blocage avant
+/// le menu principal) ; puis lancement effectif, en mode normal ou WeMod.
+#[allow(clippy::too_many_arguments)]
+fn steam_gate_then_launch(
+    root: &crate::config::AppRoot,
+    game: &crate::config::Game,
+    status: &Label,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    running: &Running,
+    trainer_combo: &Option<DropDown>,
+    trainers: &[PathBuf],
+    we_mod: bool,
+) {
+    if crate::prefix::is_steam_game(&game.exe) && !crate::prefix::steam_client_running() {
+        let appid = crate::prefix::steam_appid(&game.exe);
+        let r = root.clone();
+        let g = game.clone();
+        let st = status.clone();
+        let g2 = games.clone();
+        let rn = running.clone();
+        let tc = trainer_combo.clone();
+        let trs = trainers.to_vec();
+        open_steam_client_confirm(game, appid, move || {
+            do_launch_or_wemod(&r, &g, &st, &g2, &rn, &tc, &trs, we_mod);
+        });
+    } else {
+        do_launch_or_wemod(
+            root, game, status, games, running, trainer_combo, trainers, we_mod,
+        );
+    }
+}
+
+/// Lancement effectif : mode normal (jeu + trainer choisi) ou WeMod.
+#[allow(clippy::too_many_arguments)]
+fn do_launch_or_wemod(
+    root: &crate::config::AppRoot,
+    game: &crate::config::Game,
+    status: &Label,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    running: &Running,
+    trainer_combo: &Option<DropDown>,
+    trainers: &[PathBuf],
+    we_mod: bool,
+) {
+    if we_mod {
+        wemod_launch_game(root, game, status, games, running);
+    } else {
+        launch_game(root, game, status, games, running, trainer_combo, trainers);
+    }
+}
+
+/// Lancement effectif du jeu (+ trainer choisi) : persistance du Proton dans
+/// games.json, lancement dans le préfixe dédié, suivi des processus en cours.
+fn launch_game(
+    root: &crate::config::AppRoot,
+    game: &crate::config::Game,
+    status: &Label,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    running: &Running,
+    trainer_combo: &Option<DropDown>,
+    trainers: &[PathBuf],
+) {
+    {
+        let mut gb = games.borrow_mut();
+        if let Some(gm) = gb.games.iter_mut().find(|x| x.exe == game.exe) {
+            gm.proton = game.proton.clone();
+        }
+        let _ = gb.save(root);
+    }
+    match crate::prefix::launch(root, game) {
+        Ok(pid) => {
+            let sel = trainer_combo
+                .as_ref()
+                .and_then(|c| trainers.get(c.selected() as usize))
+                .cloned();
+            let tr = crate::trainer::spawn_trainer(root, game, sel.as_deref());
+            running
+                .borrow_mut()
+                .insert(game.exe.to_string_lossy().into_owned(), (pid, tr));
+            let msg = match tr {
+                Some(tpid) => format!(
+                    "« {} » lancé (pid {}) — trainer aussi (pid {})",
+                    game.name, pid, tpid
+                ),
+                None => format!("« {} » lancé (pid {})", game.name, pid),
+            };
+            status.set_label(&msg);
+        }
+        Err(e) => status.set_label(&format!("Lancement : {}", e)),
+    }
+}
+
+/// WeMod + jeu dans le même préfixe : persistance du Proton choisi, fenêtre
+/// « premier lancement » si le préfixe n'a jamais servi, thread
+/// d'installation/lancement et suivi du canal (pattern du bouton WeMod).
+fn wemod_launch_game(
+    root: &crate::config::AppRoot,
+    game: &crate::config::Game,
+    status: &Label,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    running: &Running,
+) {
+    {
+        let mut gb = games.borrow_mut();
+        if let Some(gm) = gb.games.iter_mut().find(|x| x.exe == game.exe) {
+            gm.proton = game.proton.clone();
+        }
+        let _ = gb.save(root);
+    }
+    // lancement en tâche de fond (WeMod démarre 3 s avant le jeu)
+    // Premier lancement (préfixe à préparer : .NET 4.8, polices…) :
+    // barre d'activité indéterminée pour montrer que ça travaille.
+    let first_setup = crate::wemod::needs_first_setup(root, game);
+    let busy = if first_setup {
+        Some(BusyWin::show(
+            "Lancement de WeMod",
+            &format!(
+                "Premier lancement de WeMod + « {} » : préparation du préfixe \
+(.NET 4.8, polices, registre)… cela peut prendre plusieurs minutes.",
+                game.name
+            ),
+        ))
+    } else {
+        None
+    };
+    let (tx, rx) = std::sync::mpsc::channel::<Result<(u32, u32), String>>();
+    let r2 = root.clone();
+    let g2c = game.clone();
+    std::thread::spawn(move || {
+        let res = crate::wemod::launch_with_game(
+            &r2,
+            &g2c,
+            g2c.proton.as_deref().map(std::path::Path::new),
+        )
+        .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(res);
+    });
+    status.set_label(&format!(
+        "Lancement de WeMod + « {} »… (1ʳᵉ fois : installation de .NET dans le préfixe, plusieurs minutes)",
+        game.name
+    ));
+    let rx = Rc::new(RefCell::new(rx));
+    let st2 = status.clone();
+    let rn2 = running.clone();
+    let key = game.exe.to_string_lossy().into_owned();
+    let gname = game.name.clone();
+    gtk4::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+        use std::sync::mpsc::TryRecvError;
+        match rx.borrow_mut().try_recv() {
+            Ok(Ok((gpid, wpid))) => {
+                if let Some(b) = &busy {
+                    b.close();
+                }
+                rn2.borrow_mut().insert(key.clone(), (gpid, Some(wpid)));
+                st2.set_label(&format!("WeMod + « {} » lancés (pid {})", gname, gpid));
+                gtk4::glib::ControlFlow::Break
+            }
+            Ok(Err(e)) => {
+                if let Some(b) = &busy {
+                    b.close();
+                }
+                st2.set_label(&format!("WeMod : {}", e));
+                gtk4::glib::ControlFlow::Break
+            }
+            Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+            Err(_) => {
+                if let Some(b) = &busy {
+                    b.close();
+                }
+                gtk4::glib::ControlFlow::Break
+            }
+        }
+    });
+}
+
+/// Avertissement « client Steam non lancé » : un jeu Steam (steam_appid.txt à
+/// côté de l'exe ou chemin steamapps/) peut se figer AVANT le menu principal
+/// sans le client Steam — l'initialisation SteamAPI attend le client (clavier
+/// et manette sans effet, mais animation et musique qui continuent ; vérifié
+/// sur Control Ultimate Edition). Propose de lancer quand même ou d'annuler.
+fn open_steam_client_confirm(
+    game: &crate::config::Game,
+    appid: Option<String>,
+    on_continue: impl FnOnce() + 'static,
+) {
+    let dlg = Window::new();
+    dlg.set_title(Some("Client Steam non lancé"));
+    dlg.set_default_size(560, -1);
+    dlg.set_resizable(false);
+    let content = GtkBox::new(Orientation::Vertical, 12);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    let head = Label::new(Some("⚠ Le client Steam n'est pas lancé"));
+    head.add_css_class("title-3");
+    head.set_xalign(0.0);
+    content.append(&head);
+    let appid_txt = appid
+        .map(|a| format!(" (appid {})", a))
+        .unwrap_or_default();
+    let msg = Label::new(Some(&format!(
+        "« {}{} » est un jeu Steam.\n\n\
+Sans le client Steam en cours d'exécution, il peut se bloquer avant le \
+menu principal : clavier et manette sans effet, mais animation et musique qui \
+continuent (l'initialisation SteamAPI attend le client).\n\n\
+Lance le client Steam puis relance le jeu, ou lance quand même.",
+        game.name, appid_txt
+    )));
+    msg.set_wrap(true);
+    msg.set_xalign(0.0);
+    content.append(&msg);
+    let hbar = GtkBox::new(Orientation::Horizontal, 6);
+    hbar.set_halign(gtk4::Align::End);
+    let cancel = Button::with_label("Annuler");
+    cancel.connect_clicked({
+        let dlg = dlg.clone();
+        move |_| {
+            dlg.close();
+        }
+    });
+    let go = Button::with_label("Lancer quand même");
+    go.add_css_class("suggested-action");
+    let on_continue = RefCell::new(Some(on_continue));
+    go.connect_clicked({
+        let dlg = dlg.clone();
+        move |_| {
+            dlg.close();
+            if let Some(f) = on_continue.borrow_mut().take() {
+                f();
+            }
+        }
+    });
+    hbar.append(&cancel);
+    hbar.append(&go);
+    content.append(&hbar);
+    dlg.set_child(Some(&content));
+    dlg.present();
+}
+
+/// Confirmation « nettoyage du préfixe » déclenchée par un changement de
+/// version Proton : Proton met le préfixe à jour sur place quand on change de
+/// version, ce qui peut le corrompre (« Prefix has an invalid version?! »).
+/// Propose de le supprimer pour qu'il soit recréé proprement par la nouvelle
+/// version — les sauvegardes qu'il contient sont alors perdues.
+fn open_proton_clean_confirm(
+    game_name: &str,
+    prefix_dir: &std::path::Path,
+    old_proton: &str,
+    new_proton: &str,
+    on_clean: impl FnOnce() + 'static,
+    on_cancel: impl FnOnce() + 'static,
+) {
+    let dlg = Window::new();
+    dlg.set_title(Some("Changement de version Proton"));
+    dlg.set_default_size(560, -1);
+    dlg.set_resizable(false);
+    let content = GtkBox::new(Orientation::Vertical, 12);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    let head = Label::new(Some("⚠ Le préfixe doit être nettoyé"));
+    head.add_css_class("title-3");
+    head.set_xalign(0.0);
+    content.append(&head);
+    let msg = Label::new(Some(&format!(
+        "Le préfixe « {} » a été utilisé avec {} et va être lancé avec {}.\n\n\
+Proton met le préfixe à jour sur place quand on change de version, ce qui peut \
+le corrompre (« Prefix has an invalid version?! »).\n\n\
+Copy Launcher peut le supprimer pour qu'il soit recréé proprement par la \
+nouvelle version — les sauvegardes qu'il contient seront alors perdues.",
+        game_name, old_proton, new_proton
+    )));
+    msg.set_wrap(true);
+    msg.set_xalign(0.0);
+    content.append(&msg);
+    let path_lbl = Label::new(Some(&prefix_dir.to_string_lossy()));
+    path_lbl.add_css_class("dim-label");
+    path_lbl.set_wrap(true);
+    path_lbl.set_xalign(0.0);
+    content.append(&path_lbl);
+    let hbar = GtkBox::new(Orientation::Horizontal, 6);
+    hbar.set_halign(gtk4::Align::End);
+    let on_cancel_rc = RefCell::new(Some(on_cancel));
+    let on_clean_rc = RefCell::new(Some(on_clean));
+    let cancel = Button::with_label("Annuler");
+    cancel.connect_clicked({
+        let dlg = dlg.clone();
+        move |_| {
+            dlg.close();
+            if let Some(f) = on_cancel_rc.borrow_mut().take() {
+                f();
+            }
+        }
+    });
+    let go = Button::with_label("Nettoyer et lancer");
+    go.add_css_class("destructive-action");
+    go.connect_clicked({
+        let dlg = dlg.clone();
+        move |_| {
+            dlg.close();
+            if let Some(f) = on_clean_rc.borrow_mut().take() {
+                f();
+            }
+        }
+    });
+    hbar.append(&cancel);
+    hbar.append(&go);
+    content.append(&hbar);
+    dlg.set_child(Some(&content));
+    dlg.present();
+}
+
 fn open_edit_game_window(
     root: &crate::config::AppRoot,
     game: &crate::config::Game,
@@ -2129,8 +2427,8 @@ fn open_edit_game_window(
 
     let info = Label::new(Some(
         "Le préfixe Proton/Wine et le dossier du trainer sont dérivés du nom du \
-fichier .exe : changer pour un autre fichier .exe donne donc un nouveau préfixe \
-(les données de l'ancien préfixe sont conservées dans prefixes/).",
+fichier .exe : changer d'exécutable renomme automatiquement ces dossiers pour \
+conserver les données du jeu (sauvegardes, trainers).",
     ));
     info.set_wrap(true);
     info.set_xalign(0.0);
@@ -2189,7 +2487,7 @@ fichier .exe : changer pour un autre fichier .exe donne donc un nouveau préfixe
                 return;
             }
             let new_exe = new_exe.canonicalize().unwrap_or(new_exe);
-            let msg;
+            let mut msg;
             {
                 let mut gb = g2.borrow_mut();
                 let Some(pos) = gb.games.iter().position(|x| x.exe == old_exe) else {
@@ -2221,6 +2519,13 @@ fichier .exe : changer pour un autre fichier .exe donne donc un nouveau préfixe
                     return;
                 }
                 msg = format!("Jeu modifié : « {} » — {}", new_name, new_exe.display());
+                // Exécutable changé → renommer les dossiers préfixe/trainers/log
+                // pour conserver les données (sauvegardes, trainers) du jeu.
+                if new_exe != old_exe {
+                    for m in r.rename_game_data(&old_exe, &new_exe) {
+                        msg.push_str(&format!(" — {}", m));
+                    }
+                }
             }
             st.set_label(&msg);
             refresh(&l2, &g2, &r, &st, &rw, &rn);

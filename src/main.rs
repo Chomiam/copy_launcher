@@ -151,6 +151,17 @@ fn main() -> Result<()> {
                 if !exe.exists() {
                     anyhow::bail!("Fichier introuvable : {}", exe.display());
                 }
+                // Jeu Steam sans client lancé → risque de blocage avant le menu
+                // principal (l'init SteamAPI attend le client) : on prévient,
+                // sans bloquer le lancement.
+                if prefix::is_steam_game(&exe) && !prefix::steam_client_running() {
+                    eprintln!(
+                        "⚠ « {} » est un jeu Steam et le client Steam n'est pas \
+lancé : le jeu peut se bloquer avant le menu principal (clavier et manette \
+sans effet).",
+                        exe.display()
+                    );
+                }
                 games.upsert(&exe, &root)?;
                 // options enregistrées pour ce jeu (Proton forcé, synchro,
                 // options de lancement) plutôt que les valeurs par défaut
