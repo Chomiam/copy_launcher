@@ -244,7 +244,11 @@ pub fn needs_first_setup(root: &crate::config::AppRoot, game: &crate::config::Ga
     let dotnet_files =
         pfx.join("drive_c/windows/Microsoft.NET/Framework/v4.0.30319/mscorlib.dll").is_file()
             || pfx.join("drive_c/windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll").is_file();
-    fresh_prefix || !(dotnet_marker && dotnet_files)
+    // mscoree natif inclus : un .NET « installé » (marqueur + mscorlib) mais sans
+    // mscoree.dll natif doit repasser par la préparation, pas échouer à chaque lancement.
+    let mscoree_ok = is_native_mscoree(&pfx.join("drive_c/windows/system32/mscoree.dll"))
+        || is_native_mscoree(&pfx.join("drive_c/windows/syswow64/mscoree.dll"));
+    fresh_prefix || !(dotnet_marker && dotnet_files && mscoree_ok)
 }
 
 /// Le préfixe du jeu doit avoir .NET Framework 4.x pour que WeMod démarre :
@@ -283,7 +287,25 @@ fn ensure_prefix_deps(
         || pfx.join(".copy_launcher_wemod_deps").is_file();
     let dotnet_files = pfx.join("drive_c/windows/Microsoft.NET/Framework/v4.0.30319/mscorlib.dll").is_file()
         || pfx.join("drive_c/windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll").is_file();
-    if !(dotnet_marker && dotnet_files) {
+    // ndp48 peut sortir en code accepté (0/194/3010) — ou être interrompu en cours
+    // d'extraction — sans laisser de mscoree.dll natif : WeModAuxiliaryService ne
+    // démarre pas et, le marqueur existant, l'installation n'est jamais retentée
+    // (préfixe bloqué en échec à chaque lancement). Exiger aussi le mscoree natif
+    // dans le portique « .NET installé », avec un nombre limité de tentatives
+    // (fichier compteur) pour ne pas relancer une installation de plusieurs minutes
+    // à chaque lancement sur un wine qui ne parvient pas à l'achever.
+    let mscoree_ok = is_native_mscoree(&pfx.join("drive_c/windows/system32/mscoree.dll"))
+        || is_native_mscoree(&pfx.join("drive_c/windows/syswow64/mscoree.dll"));
+    let tries_file = pfx.join(".copy_launcher_ndp48_tries");
+    let tries: u32 = std::fs::read_to_string(&tries_file)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    const MAX_NDP48_TRIES: u32 = 3;
+    if dotnet_marker && dotnet_files && mscoree_ok {
+        // préfixe complet : oubli d'un compteur d'une préparation déjà réussie
+        let _ = std::fs::remove_file(&tries_file);
+    } else if tries < MAX_NDP48_TRIES {
         // .NET 4.8 hors-ligne (téléchargé une fois, mis en cache dans wemod/)
         let ndp = wemod_root(root).join("ndp48-x86-x64-allos-enu.exe");
         if !ndp.is_file() {
@@ -307,6 +329,8 @@ fn ensure_prefix_deps(
         let ndp_s = ndp.to_string_lossy().into_owned();
         let st = step(&[&ndp_s, "/q", "/norestart"])?;
         let code = st.code().unwrap_or(-1);
+        // la tentative est comptée même en cas de code inattendu (échec plus bas)
+        let _ = std::fs::write(&tries_file, format!("{}\n", tries + 1));
         // remettre Windows 10 (les jeux modernes en ont besoin)
         let _ = step(&["winecfg", "-v", "win10"]);
         if code != 0 && code != 194 && code != 3010 {
@@ -556,7 +580,10 @@ fn ensure_mscoree(
         }
         if !is_native_mscoree(target) {
             anyhow::bail!(
-                "prérequis .NET de WeMod incomplet : mscoree.dll natif absent dans {} (préfixe {})",
+                "prérequis .NET de WeMod incomplet : mscoree.dll natif absent dans {} \
+                 (préfixe {}) — aucune copie trouvée dans les autres préfixes. \
+                 Réinstallez .NET 4.8 dans ce préfixe (wemod/ndp48-x86-x64-allos-enu.exe) \
+                 ou copiez-y mscoree.dll depuis un préfixe sain.",
                 target.display(),
                 pfx.display()
             );

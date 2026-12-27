@@ -29,6 +29,7 @@
     <keyword>wemod</keyword>
   </keywords>
   <releases>
+    <release version="1.1.13" date="2026-12-27"/>
     <release version="1.1.12" date="2026-12-27"/>
     <release version="1.1.0" date="2026-12-26"/>
   </releases>
