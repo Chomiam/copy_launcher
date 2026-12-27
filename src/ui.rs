@@ -103,6 +103,11 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     let datalbl = Label::new(Some("📁 Données"));
     data_btn.set_child(Some(&datalbl));
     data_btn.set_tooltip_text(Some(&format!("Dossier de données : {}", root.0.display())));
+    let update_btn = Button::default();
+    let update_lbl = Label::new(Some(""));
+    update_btn.set_child(Some(&update_lbl));
+    update_btn.set_visible(false);
+    let update_url: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
     let wemod_menu = MenuButton::builder().label("WeMod").build();
     wemod_menu.set_tooltip_text(Some("Installer ou désinstaller WeMod"));
     let wemod_pop = Popover::new();
@@ -147,6 +152,7 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     bar.append(&search_btn);
     bar.append(&deps_btn);
     bar.append(&data_btn);
+    bar.append(&update_btn);
     bar.append(&wemod_menu);
 
     content.append(&bar);
@@ -215,6 +221,60 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
             open_data_window(&w, &root_c, &status_c);
         }
     });
+
+    // ---------- nouvelle version sur GitHub : bouton + popup ----------------
+    update_btn.connect_clicked({
+        let w = win.clone();
+        let url_c = update_url.clone();
+        move |_| {
+            let url = url_c.borrow().clone();
+            if url.is_empty() {
+                return;
+            }
+            let launcher = gtk4::UriLauncher::new(&url);
+            launcher.launch(
+                Some(&w),
+                Option::<&gtk4::gio::Cancellable>::None,
+                |_| {},
+            );
+        }
+    });
+
+    {
+        let (tx, rx) = std::sync::mpsc::channel::<Option<crate::update::Update>>();
+        std::thread::spawn(move || {
+            let r = crate::update::check(crate::config::VERSION).ok().flatten();
+            let _ = tx.send(r);
+        });
+        let rx = Rc::new(RefCell::new(rx));
+        let ub = update_btn.clone();
+        let ul = update_lbl.clone();
+        let uu = update_url.clone();
+        let st = status.clone();
+        let w = win.clone();
+        gtk4::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+            use std::sync::mpsc::TryRecvError;
+            match rx.borrow_mut().try_recv() {
+                Ok(Some(u)) => {
+                    ul.set_label(&format!("⬆ Nouvelle version {}", u.latest));
+                    ub.set_tooltip_text(Some(&format!(
+                        "Version {} disponible (actuelle : {}) — cliquer pour ouvrir la page GitHub",
+                        u.latest, u.current
+                    )));
+                    ub.set_visible(true);
+                    *uu.borrow_mut() = u.url.clone();
+                    st.set_label(&format!(
+                        "Nouvelle version {} disponible (actuelle : {}).",
+                        u.latest, u.current
+                    ));
+                    show_update_popup(&w, &u);
+                    gtk4::glib::ControlFlow::Break
+                }
+                Ok(None) | Err(TryRecvError::Disconnected) => gtk4::glib::ControlFlow::Break,
+                Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+            }
+        });
+    }
 
     // ---------- menu "WeMod" (barre du haut) : installer / désinstaller ----
     wemod_install_btn.connect_clicked({
@@ -310,6 +370,75 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     win.set_child(Some(&content));
     win.present();
     win
+}
+
+// ============================================================================
+// Popup « nouvelle version disponible » (vérification GitHub au démarrage)
+// ============================================================================
+fn show_update_popup(parent: &ApplicationWindow, u: &crate::update::Update) {
+    let win = Window::new();
+    win.set_title(Some("Nouvelle version disponible"));
+    win.set_transient_for(Some(parent));
+    win.set_modal(true);
+    win.set_default_size(480, -1);
+    win.set_resizable(false);
+
+    let content = GtkBox::new(Orientation::Vertical, 12);
+    content.set_margin_start(20);
+    content.set_margin_end(20);
+    content.set_margin_top(18);
+    content.set_margin_bottom(18);
+
+    let title = Label::new(Some(&format!(
+        "Copy Launcher {} est disponible (version actuelle : {})",
+        u.latest, u.current
+    )));
+    title.set_wrap(true);
+    title.set_xalign(0.0);
+
+    let detail = Label::new(Some(
+        "Une nouvelle version a été publiée sur GitHub (papycopy/copy_launcher).\nTéléchargez-la depuis la page de la release :",
+    ));
+    detail.set_wrap(true);
+    detail.set_xalign(0.0);
+
+    let link = gtk4::LinkButton::new(&u.url);
+    link.set_halign(gtk4::Align::Start);
+    link.set_tooltip_text(Some("Ouvrir la page de la release dans le navigateur"));
+
+    let buttons = GtkBox::new(Orientation::Horizontal, 8);
+    buttons.set_halign(gtk4::Align::End);
+    let open_btn = Button::with_label("Ouvrir la page GitHub");
+    let close_btn = Button::with_label("Fermer");
+
+    open_btn.connect_clicked({
+        let w = win.clone();
+        let url = u.url.clone();
+        move |_| {
+            let launcher = gtk4::UriLauncher::new(&url);
+            launcher.launch(
+                Some(&w),
+                Option::<&gtk4::gio::Cancellable>::None,
+                |_| {},
+            );
+            w.close();
+        }
+    });
+    close_btn.connect_clicked({
+        let w = win.clone();
+        move |_| {
+            w.close();
+        }
+    });
+
+    buttons.append(&open_btn);
+    buttons.append(&close_btn);
+    content.append(&title);
+    content.append(&detail);
+    content.append(&link);
+    content.append(&buttons);
+    win.set_child(Some(&content));
+    win.present();
 }
 
 // ============================================================================

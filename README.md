@@ -30,13 +30,14 @@ En ligne de commande :
 ```sh
 copy_launcher --data-root                      # affiche le dossier de données courant
 copy_launcher --move-data-root ~/Jeux/cl      # déplace les données vers un autre dossier
+copy_launcher --check-update                   # vérifie s'il existe une nouvelle version sur GitHub
 ```
 
 ## Installation
 
-- Solus : `sudo eopkg install copy_launcher-1.1.6-1-1-x86_64.eopkg`
-- Debian/Ubuntu : `sudo apt install ./copy_launcher_1.1.6-1_amd64.deb`
-- Fedora/RHEL/openSUSE : `sudo dnf install ./copy_launcher-1.1.6-1.x86_64.rpm`
+- Solus : `sudo eopkg install copy_launcher-1.1.7-1-1-x86_64.eopkg`
+- Debian/Ubuntu : `sudo apt install ./copy_launcher_1.1.7-1_amd64.deb`
+- Fedora/RHEL/openSUSE : `sudo dnf install ./copy_launcher-1.1.7-1.x86_64.rpm`
 
 Dépendance : GTK4 (`libgtk-4` sur Solus, `libgtk-4-1` sur Debian, `gtk4` sur Fedora).
 

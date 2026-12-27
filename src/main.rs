@@ -5,6 +5,7 @@ mod prefix;
 mod sync;
 mod trainer;
 mod ui;
+mod update;
 mod wemod;
 
 use anyhow::{Context, Result};
@@ -24,7 +25,7 @@ fn main() -> Result<()> {
         match args.as_str() {
             "--help" | "-h" => {
                 println!(
-                    "Copy Launcher {}\n\nUsage:\n  copy_launcher            ouvre l'interface GTK\n  copy_launcher --check-deps   vérifie les dépendances (distribution détectée)\n  copy_launcher --scan         liste les jeux trouvés dans Steam/Heroic/Faugus\n  copy_launcher --sync-check <exe>  diagnostic synchro sauvegardes Steam ↔ lanceur\n  copy_launcher --find-trainer <nom>  liste les pages FLiNG d'un jeu\n  copy_launcher --install-deps installe les dépendances manquantes\n  copy_launcher --data-root    affiche le dossier de données courant (données, préfixes, trainers)\n  copy_launcher --move-data-root <dossier>  déplace les données vers un autre dossier et l'enregistre\n  copy_launcher <game.exe>    lance directement un jeu avec son préfixe dédié\n\nDossier de données par défaut : ~/.copy_launcher (dossier caché du dossier personnel).\nIl se change dans l'interface (bouton « 📁 Données ») ou via --move-data-root ;\nCOPY_LAUNCHER_HOME=<chemin> force la racine (prioritaire).",
+                    "Copy Launcher {}\n\nUsage:\n  copy_launcher            ouvre l'interface GTK\n  copy_launcher --check-deps   vérifie les dépendances (distribution détectée)\n  copy_launcher --scan         liste les jeux trouvés dans Steam/Heroic/Faugus\n  copy_launcher --sync-check <exe>  diagnostic synchro sauvegardes Steam ↔ lanceur\n  copy_launcher --find-trainer <nom>  liste les pages FLiNG d'un jeu\n  copy_launcher --install-deps installe les dépendances manquantes\n  copy_launcher --data-root    affiche le dossier de données courant (données, préfixes, trainers)\n  copy_launcher --move-data-root <dossier>  déplace les données vers un autre dossier et l'enregistre\n  copy_launcher --check-update   vérifie s'il existe une nouvelle version sur GitHub\n  copy_launcher <game.exe>    lance directement un jeu avec son préfixe dédié\n\nDossier de données par défaut : ~/.copy_launcher (dossier caché du dossier personnel).\nIl se change dans l'interface (bouton « 📁 Données ») ou via --move-data-root ;\nCOPY_LAUNCHER_HOME=<chemin> force la racine (prioritaire).",
                     config::VERSION
                 );
                 return Ok(());
@@ -57,6 +58,23 @@ fn main() -> Result<()> {
                     println!("Déplacé vers {} : {}", dest_path.display(), moved.join(", "));
                 }
                 println!("Redémarre Copy Launcher pour utiliser le nouveau dossier.");
+                return Ok(());
+            }
+            "--check-update" => {
+                match update::check(config::VERSION) {
+                    Ok(Some(u)) => {
+                        println!(
+                            "Nouvelle version disponible : {} (actuelle : {})\n{}",
+                            u.latest, u.current, u.url
+                        );
+                    }
+                    Ok(None) => {
+                        println!("Copy Launcher {} est à jour.", config::VERSION);
+                    }
+                    Err(e) => {
+                        anyhow::bail!("Vérification de version impossible : {e:#}");
+                    }
+                }
                 return Ok(());
             }
             "--check-deps" => {
