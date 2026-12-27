@@ -133,8 +133,9 @@ pub fn launch_with_game(
     }
     let prefix_dir = root.game_prefix(&game.exe);
     std::fs::create_dir_all(&prefix_dir).context("création du dossier du préfixe")?;
-    let _ = ensure_login_link(root, &prefix_dir);
     ensure_prefix_deps(root, game, &prefix_dir, proton_choice)?;
+    // après ensure_prefix_deps : le préfixe existe (winecfg a créé drive_c/users)
+    let _ = ensure_login_link(root, &prefix_dir);
 
     // 1) WeMod dans le préfixe du jeu (même WINEPREFIX que le jeu)
     let wexe = pick_exe(root);
@@ -188,6 +189,10 @@ fn ensure_prefix_deps(
     proton_choice: Option<&Path>,
 ) -> Result<()> {
     let pfx = prefix_dir.join("compatdata/pfx");
+    // Wine ne crée pas les dossiers intermédiaires du préfixe : sans ce
+    // create_dir_all, un préfixe jamais lancé (compatdata/ absent) fait échouer
+    // « wine winecfg » puis l'installateur .NET avec « chdir to … : No such file ».
+    std::fs::create_dir_all(&pfx).context("création du dossier du préfixe .NET")?;
     let proton = proton_choice
         .map(|p| p.to_path_buf())
         .or_else(crate::prefix::find_proton)
@@ -197,6 +202,8 @@ fn ensure_prefix_deps(
         .map(|d| d.join("files/bin"))
         .context("chemin Proton inattendu")?;
     let wine = bindir.join("wine");
+
+    let fresh_prefix = !pfx.join("creation_sync_guard").is_file();
 
     let dotnet_marker = pfx.join(".wemod_installer").is_file()
         || pfx.join(".copy_launcher_wemod_deps").is_file();
@@ -235,9 +242,113 @@ fn ensure_prefix_deps(
 
     // Réparation idempotente des prérequis .NET (clés + mscoree natif) :
     // utile aussi pour les préfixes créés avant ce correctif.
+    ensure_font_links(&proton, &pfx);
     ensure_netfx_registry(&wine, &pfx)?;
+    ensure_system_fonts(&wine, &pfx);
     ensure_mscoree(&pfx, root, game)?;
+    if fresh_prefix {
+        let ws = bindir.join("wineserver");
+        let flush = || {
+            if ws.is_file() {
+                let _ = Command::new(&ws).arg("-k").env("WINEPREFIX", &pfx).status();
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+            }
+        };
+        // 1) vider le registre (clés .NET + Fonts) sur le disque
+        flush();
+        // 2) laisser Proton initialiser le préfixe (creation_sync_guard) avec
+        // `attrib.exe` (sort tout de suite, ~2 s). Son rewrite de system.reg
+        // pour MachineGuid part du disque vidé -> clés .NET/Fonts préservées.
+        if let Some(compat) = pfx.parent() {
+            let dummy = pfx.join("drive_c/windows/system32/attrib.exe");
+            let _ = Command::new(&proton)
+                .arg("run")
+                .arg(&dummy)
+                .env("STEAM_COMPAT_DATA_PATH", compat)
+                .env("WINEPREFIX", &pfx)
+                .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", crate::prefix::steam_install_path())
+                .env("MANGOHUD", "0")
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+        // 3) ré-importer les Fonts (le guard existe : plus de réécriture) +
+        // flush final pour que le prochain `proton run` les voie.
+        ensure_font_links(&proton, &pfx);
+        ensure_system_fonts(&wine, &pfx);
+        flush();
+    }
     Ok(())
+}
+
+/// Crée les liens symboliques des polices dans C:\windows\Fonts (ce que fait
+/// Proton dans `create_fonts_symlinks`, mais trop tard : au premier `proton
+/// run`). Sans fichiers présents, Wine purge au shutdown les entrées Fonts
+/// héritées de wine.inf (Tahoma…), et Chromium/DirectWrite boucle alors sur
+/// « base::win::SystemFonts lazy setup » jusqu'au stack overflow : WeMod
+/// n'affiche jamais sa fenêtre (et ne marche qu'au 2e lancement).
+fn ensure_font_links(proton: &Path, pfx: &Path) {
+    let files = match proton.parent() {
+        Some(tool) => tool.join("files"),
+        None => return,
+    };
+    let fonts = pfx.join("drive_c/windows/Fonts");
+    if std::fs::create_dir_all(&fonts).is_err() {
+        return;
+    }
+    for dir in [files.join("share/fonts"), files.join("share/wine/fonts")] {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten() {
+            let p = e.path();
+            let ext = p.extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext != "ttf" && ext != "ttc" {
+                continue;
+            }
+            let name = e.file_name();
+            let link = fonts.join(&name);
+            if std::fs::symlink_metadata(&link).is_ok() {
+                continue;
+            }
+            let _ = std::os::unix::fs::symlink(&p, &link);
+        }
+    }
+}
+
+/// Importe les entrées Fonts manquantes (Tahoma, Marlett, Symbol…) dans le
+/// registre vivant. Un simple `reg add` peut être perdu si Wine réécrit
+/// system.reg à l'arrêt ; `reg import` après création des liens de polices
+/// persiste. Nécessaire car l'installation .NET / un préfixe neuf laisse
+/// Chromium boucler sur la police système Tahoma jusqu'au stack overflow.
+fn ensure_system_fonts(wine: &Path, pfx: &Path) {
+    const FONTS: [(&str, &str); 7] = [
+        ("Marlett (TrueType)", "marlett.ttf"),
+        ("Microsoft Yahei (TrueType)", "msyh.ttf"),
+        ("Symbol (TrueType)", "symbol.ttf"),
+        ("Tahoma (TrueType)", "tahoma.ttf"),
+        ("Tahoma Bold (TrueType)", "tahomabd.ttf"),
+        ("Webdings (TrueType)", "webdings.ttf"),
+        ("Wingdings (TrueType)", "wingding.ttf"),
+    ];
+    let reg_path = pfx.join(".copy_launcher_fonts.reg");
+    let mut reg = String::from("REGEDIT4\r\n\r\n[HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows NT\\CurrentVersion\\Fonts]\r\n");
+    for (name, file) in FONTS {
+        reg.push_str(&format!("\"{name}\"=\"{file}\"\r\n"));
+    }
+    if std::fs::write(&reg_path, reg).is_err() {
+        return;
+    }
+    let win = format!(
+        "Z:{}",
+        reg_path.display().to_string().replace('/', "\\")
+    );
+    let _ = Command::new(wine)
+        .args(["reg", "import", &win])
+        .env("WINEPREFIX", pfx)
+        .status();
+    let _ = std::fs::remove_file(&reg_path);
 }
 
 /// Force les clés de registre .NET Framework utilisées par mscoree.dll

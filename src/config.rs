@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const VERSION: &str = "1.1.0";
+pub const VERSION: &str = "1.1.6";
 
 /// Dossier de données par défaut : dossier caché du dossier personnel.
 pub const DEFAULT_DIR_NAME: &str = ".copy_launcher";
