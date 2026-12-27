@@ -160,12 +160,12 @@ pub fn launch_with_game(
 
     // 1) WeMod dans le préfixe du jeu (même WINEPREFIX que le jeu)
     let wexe = pick_exe(root);
-    let wpid = crate::prefix::run_prefixed(&prefix_dir, &wexe, proton_choice)
+    let wpid = crate::prefix::run_prefixed(&prefix_dir, &wexe, proton_choice, &[])
         .context("lancement de WeMod")?;
     // laisser WeMod démarrer (Electron) avant de lancer le jeu
     std::thread::sleep(std::time::Duration::from_secs(3));
-    // 2) le jeu, dans le même préfixe
-    let gpid = crate::prefix::run_prefixed(&prefix_dir, &game.exe, proton_choice)
+    // 2) le jeu, dans le même préfixe (avec ses options de lancement)
+    let gpid = crate::prefix::run_prefixed(&prefix_dir, &game.exe, proton_choice, &game.launch_args())
         .with_context(|| format!("lancement de « {} »", game.name))?;
     // 3) quand le jeu se ferme, fermer WeMod (comportement du .bat d'origine).
     //    On ne surveille PAS le pid du wrapper proton (il rend la main dès que

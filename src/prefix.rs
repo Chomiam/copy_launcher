@@ -308,7 +308,7 @@ fn proton_version(proton: &Path) -> String {
 
 /// En-tête écrit dans le log à chaque lancement : date, version du lanceur,
 /// distribution et version du système, moteur (Proton/Wine) et chemins.
-pub fn log_header(exe: &Path, prefix_dir: &Path, proton: Option<&Path>, wine: Option<&Path>) -> String {
+pub fn log_header(exe: &Path, prefix_dir: &Path, proton: Option<&Path>, wine: Option<&Path>, args: &[String]) -> String {
     let now = Command::new("date")
         .arg("+%Y-%m-%d %H:%M:%S %Z")
         .output()
@@ -329,6 +329,9 @@ pub fn log_header(exe: &Path, prefix_dir: &Path, proton: Option<&Path>, wine: Op
         s.push_str(&format!("Wine            : {} ({})\n", w.display(), "aucun Proton trouvé"));
     } else {
         s.push_str("Moteur          : aucun Proton ni Wine trouvé\n");
+    }
+    if !args.is_empty() {
+        s.push_str(&format!("Options lancement: {}\n", args.join(" ")));
     }
     s.push_str("============================================================\n");
     s
@@ -366,7 +369,7 @@ pub fn launch(root: &crate::config::AppRoot, game: &crate::config::Game) -> Resu
         }
     }
 
-    let pid = run_prefixed(&prefix_dir, &game.exe, game.proton.as_deref().map(Path::new))?;
+    let pid = run_prefixed(&prefix_dir, &game.exe, game.proton.as_deref().map(Path::new), &game.launch_args())?;
 
     // push des sauvegardes une fois le jeu fermé (processus proton/wine terminé)
     if let Some((steam_pfx, folders)) = push_ctx {
@@ -524,8 +527,9 @@ fn write_prefix_dxvk_conf(prefix_dir: &Path) -> Option<PathBuf> {
 /// Lance un executable dans le préfixe d'un jeu (Proton prioritaire, sinon Wine),
 /// avec les variables d'environnement complètes. Utilisé pour le jeu ET pour
 /// le trainer : même WINEPREFIX, donc pas de conflit de lock pfx.lock quand
-/// les deux tournent en parallèle.
-pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>) -> Result<u32> {
+/// les deux tournent en parallèle. `args` : options de lancement du jeu
+/// (champ « options de lancement »), vides pour un trainer/WeMod.
+pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>, args: &[String]) -> Result<u32> {
     // dxvk.conf dédié au préfixe (DXVK_CONFIG_FILE) : présent natif sur l'écran.
     // NB : seul le DXVK hérité est rendu persistant — on ne pousse plus
     // enableDummyCompositionSwapchain, qui figeait le présent en fullscreen
@@ -547,6 +551,8 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>)
                 .arg("com.valvesoftware.Steam");
         }
         cmd.arg("run").arg(exe);
+        // options de lancement saisies par jeu (ajoutées à la ligne de commande)
+        cmd.args(args);
         // cwd = dossier de l'exe : les jeux cherchent .\data\ etc. relatifs a leur
         // repertoire (sinon: "Cannot find the .\data\ directory!").
         if let Some(dir) = exe.parent() {
@@ -577,7 +583,7 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>)
         inherit_display_env(&mut cmd);
         // log du jeu : en-tête (version du lanceur, distribution, Proton) puis
         // stdout/stderr du processus Proton/Wine redirigés vers logs/<jeu>.log.
-        append_log(prefix_dir, &log_header(exe, prefix_dir, Some(&proton), None));
+        append_log(prefix_dir, &log_header(exe, prefix_dir, Some(&proton), None, args));
         redirect_to_log(&mut cmd, prefix_dir);
         // groupe de processus dédié : permet l'arrêt forcé de tout l'arbre
         // (proton → wine → jeu) via kill -<pid>.
@@ -598,6 +604,8 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>)
         } else {
             cmd.arg(exe);
         }
+        // options de lancement saisies par jeu (ajoutées à la ligne de commande)
+        cmd.args(args);
         // cwd = dossier de l'exe (idem que la branche Proton).
         if let Some(dir) = exe.parent() {
             cmd.current_dir(dir);
@@ -613,7 +621,7 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>)
             cmd.env("DXVK_CONFIG_FILE", c);
         }
         inherit_display_env(&mut cmd);
-        append_log(prefix_dir, &log_header(exe, prefix_dir, None, Some(&wine)));
+        append_log(prefix_dir, &log_header(exe, prefix_dir, None, Some(&wine), args));
         redirect_to_log(&mut cmd, prefix_dir);
         #[cfg(unix)]
         cmd.process_group(0);

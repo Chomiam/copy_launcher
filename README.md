@@ -12,6 +12,9 @@ Lanceur de jeux Windows (`.exe`) pour Linux, en GTK4 (gtk-rs) :
   version de Copy Launcher, distribution + version et Proton utilisé, avec bouton pour
   copier le tout dans le presse-papier ;
 - **un seul lancement à la fois par jeu** (refus si le jeu tourne déjà dans son préfixe) ;
+- **options de lancement par jeu** (menu **⚙ Options → 🎛 Options de lancement**) :
+  arguments passés au jeu au lancement (ex. : `-windowed -nosplash`), conservés
+  dans `games.json` et repris par le bouton Lancer, WeMod et le CLI ;
 - **barre d'activité** (progression indéterminée + spinner) pendant le premier lancement
   de WeMod (préparation .NET du préfixe, plusieurs minutes) ;
 - **popup de nouvelle version** avec commandes copiables pour mettre à jour via eopkg,
@@ -54,20 +57,20 @@ copy_launcher --check-update                   # vérifie s'il existe une nouvel
 Solus :
 
 ```sh
-sudo eopkg -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.10/copy_launcher-1.1.10-1-1-x86_64.eopkg
+sudo eopkg -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.11/copy_launcher-1.1.11-1-1-x86_64.eopkg
 ```
 
 Debian/Ubuntu :
 
 ```sh
-curl -fsSL -O https://github.com/papycopy/copy_launcher/releases/download/v1.1.10/copy_launcher_1.1.10-1_amd64.deb
-sudo apt install ./copy_launcher_1.1.10-1_amd64.deb
+curl -fsSL -O https://github.com/papycopy/copy_launcher/releases/download/v1.1.11/copy_launcher_1.1.11-1_amd64.deb
+sudo apt install ./copy_launcher_1.1.11-1_amd64.deb
 ```
 
 Fedora/RHEL/openSUSE :
 
 ```sh
-sudo dnf -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.10/copy_launcher-1.1.10-1.x86_64.rpm
+sudo dnf -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.11/copy_launcher-1.1.11-1.x86_64.rpm
 ```
 
 Dépendance : GTK4 (`libgtk-4` sur Solus, `libgtk-4-1` sur Debian, `gtk4` sur Fedora).

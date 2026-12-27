@@ -6,7 +6,8 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const VERSION: &str = "1.1.10";
+/// Version du lanceur — alignée sur Cargo.toml automatiquement.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Dossier de données par défaut : dossier caché du dossier personnel.
 pub const DEFAULT_DIR_NAME: &str = ".copy_launcher";
@@ -290,6 +291,10 @@ pub struct Game {
     /// Vide = détection automatique au lancement.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub save_paths: Vec<String>,
+    /// Options de lancement : arguments ajoutés à la ligne de commande du jeu
+    /// au lancement (ex. « -windowed -nosplash »). Vide = aucun argument.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub launch_options: String,
 }
 
 fn is_false(b: &bool) -> bool { !b }
@@ -298,13 +303,49 @@ impl Game {
     /// Jeu avec un nom d'affichage explicite (ex. nom trouvé dans
     /// Steam/Heroic/Faugus) plutôt que le nom du binaire.
     pub fn with_name(name: impl Into<String>, exe: impl AsRef<Path>) -> Self {
-        Game { name: name.into(), exe: exe.as_ref().to_path_buf(), proton: None, sync_steam: false, save_paths: Vec::new() }
+        Game { name: name.into(), exe: exe.as_ref().to_path_buf(), proton: None, sync_steam: false, save_paths: Vec::new(), launch_options: String::new() }
     }
 
     pub fn new(exe: impl AsRef<Path>) -> Self {
         let exe = exe.as_ref().to_path_buf();
         let name = exe.file_stem().unwrap_or_default().to_string_lossy().to_string();
-        Game { name, exe, proton: None, sync_steam: false, save_paths: Vec::new() }
+        Game { name, exe, proton: None, sync_steam: false, save_paths: Vec::new(), launch_options: String::new() }
+    }
+
+    /// Arguments de lancement (champ « options de lancement »), découpés en
+    /// arguments distincts : les espaces séparent les arguments, les
+    /// guillemets doubles ou simples protègent les valeurs contenant des
+    /// espaces (« -name "Mon Jeu" » → ["-name", "Mon Jeu"]).
+    pub fn launch_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut started = false;
+        let mut quote: Option<char> = None;
+        for ch in self.launch_options.chars() {
+            match quote {
+                Some(q) => {
+                    if ch == q { quote = None; } else { cur.push(ch); }
+                }
+                None => {
+                    if ch == '"' || ch == '\'' {
+                        quote = Some(ch);
+                        started = true;
+                    } else if ch.is_whitespace() {
+                        if started {
+                            args.push(std::mem::take(&mut cur));
+                            started = false;
+                        }
+                    } else {
+                        cur.push(ch);
+                        started = true;
+                    }
+                }
+            }
+        }
+        if started || !cur.is_empty() {
+            args.push(cur);
+        }
+        args
     }
 }
 

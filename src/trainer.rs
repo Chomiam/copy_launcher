@@ -605,5 +605,5 @@ pub fn spawn_trainer(root: &crate::config::AppRoot, game: &crate::config::Game, 
     let t = trainer.map(|p| p.to_path_buf())
         .or_else(|| find_latest_trainer(root, &game.exe))?;
     let prefix_dir = root.game_prefix(&game.exe);
-    crate::prefix::run_prefixed(&prefix_dir, &t, game.proton.as_deref().map(Path::new)).ok()
+    crate::prefix::run_prefixed(&prefix_dir, &t, game.proton.as_deref().map(Path::new), &[]).ok()
 }

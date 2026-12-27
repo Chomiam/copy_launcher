@@ -152,7 +152,14 @@ fn main() -> Result<()> {
                     anyhow::bail!("Fichier introuvable : {}", exe.display());
                 }
                 games.upsert(&exe, &root)?;
-                let game = config::Game::new(exe);
+                // options enregistrées pour ce jeu (Proton forcé, synchro,
+                // options de lancement) plutôt que les valeurs par défaut
+                let game = games
+                    .games
+                    .iter()
+                    .find(|g| g.exe == exe)
+                    .cloned()
+                    .unwrap_or_else(|| config::Game::new(exe));
                 let _pid = prefix::launch(&root, &game)
                     .context("Lancement du jeu")?;
                 println!("Jeu lancé (pid {})", _pid);

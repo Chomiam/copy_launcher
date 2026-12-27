@@ -516,10 +516,11 @@ fn show_update_popup(parent: &ApplicationWindow, u: &crate::update::Update) {
         }
     });
 
-    // Commandes de mise à jour copiables (eopkg / deb / rpm) : télécharger le
-    // paquet de la release puis exécuter la commande correspondant à sa distro.
+    // Commandes de mise à jour copiables (eopkg / deb / rpm) : téléchargement
+    // du paquet depuis la release GitHub puis installation — mêmes commandes
+    // que le README.
     let cmds_title = Label::new(Some(
-        "Ou installe la nouvelle version avec son paquet (téléchargé depuis la page de la release) :",
+        "Ou télécharge et installe la nouvelle version (commandes téléchargement + installation) :",
     ));
     cmds_title.set_wrap(true);
     cmds_title.set_xalign(0.0);
@@ -527,18 +528,25 @@ fn show_update_popup(parent: &ApplicationWindow, u: &crate::update::Update) {
     cmds_box.append(&cmds_title);
 
     let v = &u.latest;
+    let dl = format!(
+        "https://github.com/{}/releases/download/v{}",
+        crate::update::REPO,
+        v
+    );
     let commands: [(&str, String); 3] = [
         (
             "Solus (eopkg)",
-            format!("sudo eopkg install copy_launcher-{v}-1-1-x86_64.eopkg"),
+            format!("sudo eopkg -y install {dl}/copy_launcher-{v}-1-1-x86_64.eopkg"),
         ),
         (
             "Debian / Ubuntu (deb)",
-            format!("sudo apt install ./copy_launcher_{v}-1_amd64.deb"),
+            format!(
+                "curl -fsSL -O {dl}/copy_launcher_{v}-1_amd64.deb\nsudo apt install ./copy_launcher_{v}-1_amd64.deb"
+            ),
         ),
         (
             "Fedora / RHEL (rpm)",
-            format!("sudo dnf install ./copy_launcher-{v}-1.x86_64.rpm"),
+            format!("sudo dnf -y install {dl}/copy_launcher-{v}-1.x86_64.rpm"),
         ),
     ];
     for (label, cmd) in commands {
@@ -1002,6 +1010,21 @@ fn game_row(
         }
     });
 
+    let launch_opts_btn = Button::with_label("🎛 Options de lancement");
+    launch_opts_btn.set_tooltip_text(Some("Arguments passés au jeu au lancement (ex. : -windowed -nosplash)"));
+    launch_opts_btn.connect_clicked({
+        let r = root.clone();
+        let g = game.clone();
+        let g2 = games.clone();
+        let l2 = list.clone();
+        let st = status.clone();
+        let rw = rows.clone();
+        let rn = running.clone();
+        move |_| {
+            open_launch_options_window(&r, &g, &g2, &l2, &st, &rw, &rn);
+        }
+    });
+
     let wemod_btn = Button::with_label("WeMod");
     wemod_btn.set_tooltip_text(Some("Lancer WeMod + ce jeu (dans le même préfixe Proton)"));
 
@@ -1284,11 +1307,12 @@ fn game_row(
     options_box.append(&find_btn);
     options_box.append(&sync_btn);
     options_box.append(&log_btn);
+    options_box.append(&launch_opts_btn);
     options_box.append(&remove_btn);
     options_pop.set_child(Some(&options_box));
     options_btn.set_popover(Some(&options_pop));
 
-    for b in [&trainer_btn, &find_btn, &sync_btn, &log_btn, &remove_btn] {
+    for b in [&trainer_btn, &find_btn, &sync_btn, &log_btn, &launch_opts_btn, &remove_btn] {
         b.set_halign(gtk4::Align::Fill);
         close_popover_on_click(b, &options_pop);
     }
@@ -1611,6 +1635,104 @@ fn open_sync_window(
     content.append(&display);
     content.append(&bar);
     content.append(&hbar);
+    win.set_child(Some(&content));
+    win.present();
+}
+
+// ============================================================================
+// Fenêtre « Options de lancement » : champ texte pour les arguments passés au
+// jeu au lancement (ajoutés à la ligne de commande de l'exe, bouton Lancer et
+// WeMod). Enregistrés dans games.json (champ launch_options).
+// ============================================================================
+fn open_launch_options_window(
+    root: &crate::config::AppRoot,
+    game: &crate::config::Game,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    list: &ListBox,
+    status: &Label,
+    rows: &Rows,
+    running: &Running,
+) {
+    let win = Window::new();
+    win.set_title(Some(&format!("Options de lancement — {}", game.name)));
+    win.set_default_size(560, -1);
+
+    let content = GtkBox::new(Orientation::Vertical, 10);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+
+    let head = Label::new(Some(&format!(
+        "Options de lancement pour « {} » :\nces arguments sont ajoutés à la ligne de commande du jeu au lancement (bouton « Lancer » et WeMod).",
+        game.name
+    )));
+    head.set_wrap(true);
+    head.set_xalign(0.0);
+    content.append(&head);
+
+    let entry = Entry::new();
+    entry.set_placeholder_text(Some("-windowed -nosplash"));
+    entry.set_text(&game.launch_options);
+    entry.set_hexpand(true);
+    entry.set_tooltip_text(Some(
+        "Arguments passés au jeu (ex. : -windowed -nosplash). Les espaces séparent les arguments;\n\
+         les guillemets doubles ou simples protègent les valeurs contenant des espaces (ex. : -name \"Mon Jeu\").",
+    ));
+    content.append(&entry);
+
+    let info = Label::new(Some(
+        "Exemples : « -windowed », « -nologo -skipintro », « -screen-width 1920 -screen-height 1080 ».\n\
+         Ces options sont aussi notées dans le log de lancement du jeu.",
+    ));
+    info.set_wrap(true);
+    info.set_xalign(0.0);
+    info.add_css_class("dim-label");
+    content.append(&info);
+
+    let hbar = GtkBox::new(Orientation::Horizontal, 8);
+    let save_btn = Button::with_label("💾 Enregistrer");
+    let close_btn = Button::with_label("Fermer");
+
+    save_btn.connect_clicked({
+        let e = entry.clone();
+        let g2 = games.clone();
+        let exe = game.exe.clone();
+        let r = root.clone();
+        let st = status.clone();
+        let l2 = list.clone();
+        let rw = rows.clone();
+        let rn = running.clone();
+        let w = win.clone();
+        move |_| {
+            let opts = e.text().trim().to_string();
+            {
+                let mut gb = g2.borrow_mut();
+                if let Some(gm) = gb.games.iter_mut().find(|x| x.exe == exe) {
+                    gm.launch_options = opts.clone();
+                }
+                let _ = gb.save(&r);
+            }
+            let msg = if opts.is_empty() {
+                "Options de lancement effacées.".to_string()
+            } else {
+                format!("Options de lancement enregistrées : {}", opts)
+            };
+            st.set_label(&msg);
+            refresh(&l2, &g2, &r, &st, &rw, &rn);
+            w.close();
+        }
+    });
+    close_btn.connect_clicked({
+        let w = win.clone();
+        move |_| {
+            w.close();
+        }
+    });
+    hbar.append(&save_btn);
+    hbar.append(&close_btn);
+    content.append(&hbar);
+
     win.set_child(Some(&content));
     win.present();
 }
