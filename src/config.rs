@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const VERSION: &str = "1.1.8";
+pub const VERSION: &str = "1.1.9";
 
 /// Dossier de données par défaut : dossier caché du dossier personnel.
 pub const DEFAULT_DIR_NAME: &str = ".copy_launcher";
@@ -18,6 +18,14 @@ pub struct AppRoot(pub PathBuf);
 impl AppRoot {
     pub fn prefixes(&self) -> PathBuf { self.0.join("prefixes") }
     pub fn games_file(&self) -> PathBuf { self.0.join("games.json") }
+    /// Dossier des journaux de lancement des jeux.
+    pub fn logs_dir(&self) -> PathBuf { self.0.join("logs") }
+    /// Fichier de log d'un jeu (même référence que son préfixe : le slug de
+    /// l'exe, ex. logs/<slug>.log).
+    pub fn game_log(&self, exe: &Path) -> PathBuf {
+        let name = slug(&exe.file_stem().unwrap_or_default().to_string_lossy());
+        self.logs_dir().join(format!("{}.log", name))
+    }
     /// préfixe d'un jeu donné (sous-dossier nommé d'après le nom du fichier exe)
     pub fn game_prefix(&self, exe: &Path) -> PathBuf {
         let name = slug(&exe.file_stem().unwrap_or_default().to_string_lossy());

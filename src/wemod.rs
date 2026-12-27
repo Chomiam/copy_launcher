@@ -132,8 +132,21 @@ pub fn launch_with_game(
         );
     }
     let prefix_dir = root.game_prefix(&game.exe);
+    // Un seul lancement du jeu à la fois : refuser si le jeu tourne déjà
+    // (lancé par le bouton Lancer/WeMod ou hors du lanceur) dans ce préfixe.
+    if crate::prefix::game_process_running(&prefix_dir, &game.exe) {
+        anyhow::bail!(
+            "« {} » est déjà lancé — ferme-le (ou bouton « Arrêter ») avant de relancer WeMod.",
+            game.name
+        );
+    }
     std::fs::create_dir_all(&prefix_dir).context("création du dossier du préfixe")?;
+    crate::prefix::append_log(
+        &prefix_dir,
+        &format!("\n=== WeMod + {} : préparation du préfixe et lancement ===\n", game.name),
+    );
     ensure_prefix_deps(root, game, &prefix_dir, proton_choice)?;
+    crate::prefix::append_log(&prefix_dir, "=== Préfixe prêt — lancement de WeMod ===\n");
     // après ensure_prefix_deps : le préfixe existe (winecfg a créé drive_c/users)
     let _ = ensure_login_link(root, &prefix_dir);
 
@@ -171,6 +184,21 @@ pub fn launch_with_game(
         crate::prefix::stop(wpid);
     });
     Ok((gpid, wpid))
+}
+
+/// Vrai si le préfixe doit encore recevoir la préparation .NET/polices/registre
+/// de WeMod : c'est le cas du premier lancement (ou d'un préfixe incomplet),
+/// qui peut durer plusieurs minutes — l'interface affiche alors une barre
+/// d'activité indéterminée.
+pub fn needs_first_setup(root: &crate::config::AppRoot, game: &crate::config::Game) -> bool {
+    let pfx = root.game_prefix(&game.exe).join("compatdata/pfx");
+    let fresh_prefix = !pfx.join("creation_sync_guard").is_file();
+    let dotnet_marker = pfx.join(".wemod_installer").is_file()
+        || pfx.join(".copy_launcher_wemod_deps").is_file();
+    let dotnet_files =
+        pfx.join("drive_c/windows/Microsoft.NET/Framework/v4.0.30319/mscorlib.dll").is_file()
+            || pfx.join("drive_c/windows/Microsoft.NET/Framework64/v4.0.30319/mscorlib.dll").is_file();
+    fresh_prefix || !(dotnet_marker && dotnet_files)
 }
 
 /// Le préfixe du jeu doit avoir .NET Framework 4.x pour que WeMod démarre :
@@ -221,10 +249,11 @@ fn ensure_prefix_deps(
             .context("téléchargement de .NET 4.8")?;
         }
         let step = |args: &[&str]| -> Result<std::process::ExitStatus> {
-            Command::new(&wine)
-                .args(args)
-                .env("WINEPREFIX", &pfx)
-                .status()
+            let mut c = Command::new(&wine);
+            c.args(args).env("WINEPREFIX", &pfx);
+            // la sortie détaillée (.NET, winecfg…) part dans le log du jeu
+            crate::prefix::redirect_to_log(&mut c, prefix_dir);
+            c.status()
                 .with_context(|| format!("lancement de wine {:?}", args))
         };
         // passer en Windows 7 le temps de l'installation (comme wemod-launcher)
@@ -261,16 +290,15 @@ fn ensure_prefix_deps(
         // pour MachineGuid part du disque vidé -> clés .NET/Fonts préservées.
         if let Some(compat) = pfx.parent() {
             let dummy = pfx.join("drive_c/windows/system32/attrib.exe");
-            let _ = Command::new(&proton)
-                .arg("run")
+            let mut c = Command::new(&proton);
+            c.arg("run")
                 .arg(&dummy)
                 .env("STEAM_COMPAT_DATA_PATH", compat)
                 .env("WINEPREFIX", &pfx)
                 .env("STEAM_COMPAT_CLIENT_INSTALL_PATH", crate::prefix::steam_install_path())
-                .env("MANGOHUD", "0")
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status();
+                .env("MANGOHUD", "0");
+            crate::prefix::redirect_to_log(&mut c, prefix_dir);
+            let _ = c.status();
         }
         // 3) ré-importer les Fonts (le guard existe : plus de réécriture) +
         // flush final pour que le prochain `proton run` les voie.

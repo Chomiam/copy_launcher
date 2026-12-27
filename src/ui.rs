@@ -13,7 +13,8 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, DropDown, Entry, FileDialog,
-    FileFilter, Image, Label, ListBox, MenuButton, Orientation, Popover, ScrolledWindow, Window,
+    FileFilter, Image, Label, ListBox, MenuButton, Orientation, Popover, ProgressBar,
+    ScrolledWindow, Spinner, TextView, Window,
 };
 
 /// Libellé court d'un trainer pour le menu déroulant : « %20 » décodé et nom
@@ -35,6 +36,81 @@ fn trainer_label(name: &str) -> String {
 fn close_popover_on_click(btn: &Button, pop: &Popover) {
     let p = pop.clone();
     btn.connect_clicked(move |_| p.popdown());
+}
+
+/// Copie `text` dans le presse-papier du système.
+fn copy_to_clipboard(text: &str) -> bool {
+    if let Some(display) = gtk4::gdk::Display::default() {
+        let clip = display.clipboard();
+        clip.set_text(text);
+        true
+    } else {
+        false
+    }
+}
+
+/// Fenêtre d'activité indéterminée (barre de progression qui défile en boucle +
+/// spinner) affichée pendant les opérations longues (premier lancement WeMod,
+/// installation de WeMod).
+struct BusyWin {
+    win: Window,
+    done: Rc<RefCell<bool>>,
+}
+
+impl BusyWin {
+    fn show(title: &str, message: &str) -> BusyWin {
+        let win = Window::new();
+        win.set_title(Some(title));
+        win.set_default_size(500, -1);
+        win.set_resizable(false);
+
+        let content = GtkBox::new(Orientation::Vertical, 14);
+        content.set_margin_start(20);
+        content.set_margin_end(20);
+        content.set_margin_top(18);
+        content.set_margin_bottom(18);
+
+        let lbl = Label::new(Some(message));
+        lbl.set_wrap(true);
+        lbl.set_xalign(0.0);
+
+        let row = GtkBox::new(Orientation::Horizontal, 10);
+        let spinner = Spinner::new();
+        spinner.set_size_request(24, 24);
+        spinner.start();
+        let pb = ProgressBar::new();
+        pb.set_show_text(false);
+        pb.set_pulse_step(0.08);
+        pb.set_hexpand(true);
+        pb.set_valign(gtk4::Align::Center);
+        row.append(&spinner);
+        row.append(&pb);
+
+        content.append(&lbl);
+        content.append(&row);
+        win.set_child(Some(&content));
+        win.present();
+
+        let done = Rc::new(RefCell::new(false));
+        let done2 = done.clone();
+        let pb2 = pb.clone();
+        let sp2 = spinner.clone();
+        gtk4::glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
+            if *done2.borrow() {
+                sp2.stop();
+                gtk4::glib::ControlFlow::Break
+            } else {
+                pb2.pulse();
+                gtk4::glib::ControlFlow::Continue
+            }
+        });
+        BusyWin { win, done }
+    }
+
+    fn close(&self) {
+        *self.done.borrow_mut() = true;
+        self.win.close();
+    }
 }
 
 /// Dialogue d'ajout : sélection limitée aux fichiers .exe.
@@ -295,6 +371,10 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
                 return;
             }
             status_c.set_label("Installation de WeMod… (copie locale ou téléchargement ~270 Mo)");
+            let busy = BusyWin::show(
+                "Installation de WeMod",
+                "Copie locale ou téléchargement (~270 Mo), puis extraction…",
+            );
             let (tx, rx) = std::sync::mpsc::channel::<Result<PathBuf, String>>();
             let root_t = root_c.clone();
             std::thread::spawn(move || {
@@ -312,16 +392,21 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
                 use std::sync::mpsc::TryRecvError;
                 match rx.borrow_mut().try_recv() {
                     Ok(Ok(p)) => {
+                        busy.close();
                         st2.set_label(&format!("WeMod installé : {}", p.display()));
                         refresh(&l2, &g2, &r2, &st2, &rw, &rn);
                         gtk4::glib::ControlFlow::Break
                     }
                     Ok(Err(e)) => {
+                        busy.close();
                         st2.set_label(&format!("Installation de WeMod : échec — {}", e));
                         gtk4::glib::ControlFlow::Break
                     }
                     Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
-                    Err(_) => gtk4::glib::ControlFlow::Break,
+                    Err(_) => {
+                        busy.close();
+                        gtk4::glib::ControlFlow::Break
+                    }
                 }
             });
         }
@@ -380,7 +465,7 @@ fn show_update_popup(parent: &ApplicationWindow, u: &crate::update::Update) {
     win.set_title(Some("Nouvelle version disponible"));
     win.set_transient_for(Some(parent));
     win.set_modal(true);
-    win.set_default_size(480, -1);
+    win.set_default_size(660, -1);
     win.set_resizable(false);
 
     let content = GtkBox::new(Orientation::Vertical, 12);
@@ -431,11 +516,70 @@ fn show_update_popup(parent: &ApplicationWindow, u: &crate::update::Update) {
         }
     });
 
+    // Commandes de mise à jour copiables (eopkg / deb / rpm) : télécharger le
+    // paquet de la release puis exécuter la commande correspondant à sa distro.
+    let cmds_title = Label::new(Some(
+        "Ou installe la nouvelle version avec son paquet (téléchargé depuis la page de la release) :",
+    ));
+    cmds_title.set_wrap(true);
+    cmds_title.set_xalign(0.0);
+    let cmds_box = GtkBox::new(Orientation::Vertical, 8);
+    cmds_box.append(&cmds_title);
+
+    let v = &u.latest;
+    let commands: [(&str, String); 3] = [
+        (
+            "Solus (eopkg)",
+            format!("sudo eopkg install copy_launcher-{v}-1-1-x86_64.eopkg"),
+        ),
+        (
+            "Debian / Ubuntu (deb)",
+            format!("sudo apt install ./copy_launcher_{v}-1_amd64.deb"),
+        ),
+        (
+            "Fedora / RHEL (rpm)",
+            format!("sudo dnf install ./copy_launcher-{v}-1.x86_64.rpm"),
+        ),
+    ];
+    for (label, cmd) in commands {
+        let row = GtkBox::new(Orientation::Vertical, 2);
+        let name = Label::new(Some(label));
+        name.set_xalign(0.0);
+        name.add_css_class("dim-label");
+        let line = GtkBox::new(Orientation::Horizontal, 8);
+        let cmd_lbl = Label::new(Some(&cmd));
+        cmd_lbl.set_selectable(true);
+        cmd_lbl.set_xalign(0.0);
+        cmd_lbl.set_hexpand(true);
+        cmd_lbl.set_wrap(true);
+        cmd_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::None);
+        cmd_lbl.add_css_class("monospace");
+        cmd_lbl.set_tooltip_text(Some("Cliquer pour sélectionner, ou bouton Copier"));
+        let copy_btn = Button::with_label("📋 Copier");
+        copy_btn.set_valign(gtk4::Align::Center);
+        copy_btn.set_tooltip_text(Some("Copier la commande dans le presse-papier"));
+        let cmd_c = cmd.clone();
+        let cb = copy_btn.clone();
+        copy_btn.connect_clicked(move |_| {
+            if copy_to_clipboard(&cmd_c) {
+                cb.set_label("✓ Copié");
+            } else {
+                cb.set_label("Échec");
+            }
+        });
+        line.append(&cmd_lbl);
+        line.append(&copy_btn);
+        row.append(&name);
+        row.append(&line);
+        cmds_box.append(&row);
+    }
+
     buttons.append(&open_btn);
     buttons.append(&close_btn);
     content.append(&title);
     content.append(&detail);
     content.append(&link);
+    content.append(&cmds_box);
     content.append(&buttons);
     win.set_child(Some(&content));
     win.present();
@@ -848,6 +992,16 @@ fn game_row(
     let sync_btn = Button::with_label("🔄 Sync");
     sync_btn.set_tooltip_text(Some("Synchro des sauvegardes Steam : pull au lancement, push à la fermeture (réglable par jeu)"));
 
+    let log_btn = Button::with_label("📜 Log");
+    log_btn.set_tooltip_text(Some("Ouvrir le log de lancement du jeu (Proton/Wine, erreurs, distribution)"));
+    log_btn.connect_clicked({
+        let r = root.clone();
+        let g = game.clone();
+        move |_| {
+            open_log_window(&r, &g);
+        }
+    });
+
     let wemod_btn = Button::with_label("WeMod");
     wemod_btn.set_tooltip_text(Some("Lancer WeMod + ce jeu (dans le même préfixe Proton)"));
 
@@ -967,6 +1121,21 @@ fn game_row(
                 let _ = gb.save(&r);
             }
             // lancement en tâche de fond (WeMod démarre 3 s avant le jeu)
+            // Premier lancement (préfixe à préparer : .NET 4.8, polices…) :
+            // barre d'activité indéterminée pour montrer que ça travaille.
+            let first_setup = crate::wemod::needs_first_setup(&r, &g);
+            let busy = if first_setup {
+                Some(BusyWin::show(
+                    "Lancement de WeMod",
+                    &format!(
+                        "Premier lancement de WeMod + « {} » : préparation du préfixe \
+(.NET 4.8, polices, registre)… cela peut prendre plusieurs minutes.",
+                        g.name
+                    ),
+                ))
+            } else {
+                None
+            };
             let (tx, rx) = std::sync::mpsc::channel::<Result<(u32, u32), String>>();
             let r2 = r.clone();
             let g2c = g.clone();
@@ -992,16 +1161,27 @@ fn game_row(
                 use std::sync::mpsc::TryRecvError;
                 match rx.borrow_mut().try_recv() {
                     Ok(Ok((gpid, wpid))) => {
+                        if let Some(b) = &busy {
+                            b.close();
+                        }
                         rn2.borrow_mut().insert(key.clone(), (gpid, Some(wpid)));
                         st2.set_label(&format!("WeMod + « {} » lancés (pid {})", gname, gpid));
                         gtk4::glib::ControlFlow::Break
                     }
                     Ok(Err(e)) => {
+                        if let Some(b) = &busy {
+                            b.close();
+                        }
                         st2.set_label(&format!("WeMod : {}", e));
                         gtk4::glib::ControlFlow::Break
                     }
                     Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
-                    Err(_) => gtk4::glib::ControlFlow::Break,
+                    Err(_) => {
+                        if let Some(b) = &busy {
+                            b.close();
+                        }
+                        gtk4::glib::ControlFlow::Break
+                    }
                 }
             });
         }
@@ -1103,11 +1283,12 @@ fn game_row(
     options_box.append(&trainer_btn);
     options_box.append(&find_btn);
     options_box.append(&sync_btn);
+    options_box.append(&log_btn);
     options_box.append(&remove_btn);
     options_pop.set_child(Some(&options_box));
     options_btn.set_popover(Some(&options_pop));
 
-    for b in [&trainer_btn, &find_btn, &sync_btn, &remove_btn] {
+    for b in [&trainer_btn, &find_btn, &sync_btn, &log_btn, &remove_btn] {
         b.set_halign(gtk4::Align::Fill);
         close_popover_on_click(b, &options_pop);
     }
@@ -1133,6 +1314,127 @@ fn refresh_sync_display(display: &Label, paths: &Rc<RefCell<Vec<String>>>) {
         ps.join("\n")
     };
     display.set_label(&disp);
+}
+
+// ============================================================================
+// Fenêtre « Log du jeu » : affiche logs/<slug>.log (sortie Proton/Wine + en-tête
+// version du lanceur, distribution et version, Proton utilisé) avec un bouton
+// pour copier tout le contenu dans le presse-papier.
+// ============================================================================
+fn open_log_window(root: &crate::config::AppRoot, game: &crate::config::Game) {
+    let log_path = root.game_log(&game.exe);
+    let win = Window::new();
+    win.set_title(Some(&format!("Log — {}", game.name)));
+    win.set_default_size(900, 600);
+
+    let content = GtkBox::new(Orientation::Vertical, 10);
+    content.set_margin_start(14);
+    content.set_margin_end(14);
+    content.set_margin_top(12);
+    content.set_margin_bottom(12);
+
+    let head = Label::new(Some(&format!(
+        "Journal de lancement : {}",
+        log_path.display()
+    )));
+    head.set_xalign(0.0);
+    head.set_wrap(true);
+    head.set_selectable(true);
+    head.add_css_class("dim-label");
+
+    let text_view = TextView::new();
+    text_view.set_editable(false);
+    text_view.set_cursor_visible(false);
+    text_view.set_monospace(true);
+    text_view.set_wrap_mode(gtk4::WrapMode::WordChar);
+
+    let scroll = ScrolledWindow::default();
+    scroll.set_vexpand(true);
+    scroll.set_hexpand(true);
+    scroll.set_child(Some(&text_view));
+
+    let result = Label::default();
+    result.set_xalign(0.0);
+    result.set_wrap(true);
+    result.set_hexpand(true);
+
+    let copy_btn = Button::with_label("📋 Copier dans le presse-papier");
+    copy_btn.set_tooltip_text(Some("Copier tout le contenu du log"));
+    let refresh_btn = Button::with_label("🔄 Rafraîchir");
+    let close_btn = Button::with_label("Fermer");
+
+    fill_log(&log_path, &text_view, &result);
+
+    refresh_btn.connect_clicked({
+        let p = log_path.clone();
+        let tv = text_view.clone();
+        let res = result.clone();
+        move |_| {
+            fill_log(&p, &tv, &res);
+        }
+    });
+
+    copy_btn.connect_clicked({
+        let tv = text_view.clone();
+        let res = result.clone();
+        move |_| {
+            let buf = tv.buffer();
+            let text = buf
+                .text(&buf.start_iter(), &buf.end_iter(), false)
+                .to_string();
+            if text.trim().is_empty() || text.starts_with("(aucun log") || text.starts_with("(log vide") {
+                res.set_label("Rien à copier pour l'instant — lance le jeu d'abord.");
+            } else if copy_to_clipboard(&text) {
+                res.set_label(&format!(
+                    "✓ Log copié dans le presse-papier ({} caractères).",
+                    text.chars().count()
+                ));
+            } else {
+                res.set_label("Impossible de copier (presse-papier indisponible).");
+            }
+        }
+    });
+
+    close_btn.connect_clicked({
+        let w = win.clone();
+        move |_| w.close()
+    });
+
+    let hbar = GtkBox::new(Orientation::Horizontal, 8);
+    hbar.append(&copy_btn);
+    hbar.append(&refresh_btn);
+    hbar.append(&result);
+    hbar.append(&close_btn);
+
+    content.append(&head);
+    content.append(&scroll);
+    content.append(&hbar);
+    win.set_child(Some(&content));
+    win.present();
+}
+
+/// Charge (ou recharge) le fichier de log dans le TextView.
+fn fill_log(path: &std::path::Path, tv: &TextView, result: &Label) {
+    let txt = std::fs::read_to_string(path).unwrap_or_default();
+    let buf = tv.buffer();
+    if txt.trim().is_empty() {
+        let msg = if path.exists() {
+            "(log vide — relance le jeu pour l'alimenter.)".to_string()
+        } else {
+            format!(
+                "(aucun log pour l'instant — lance le jeu : le journal sera créé dans {})",
+                path.display()
+            )
+        };
+        buf.set_text(&msg);
+        result.set_label("Aucun log à copier pour le moment.");
+    } else {
+        buf.set_text(&txt);
+        result.set_label(&format!(
+            "{} caractères — bouton « Copier » pour tout copier.",
+            txt.chars().count()
+        ));
+    }
 }
 
 // ============================================================================

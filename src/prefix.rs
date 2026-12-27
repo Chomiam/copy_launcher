@@ -205,10 +205,146 @@ pub fn create_prefix(prefix_dir: &Path, _exe: &Path) -> Result<()> {
     Ok(())
 }
 
+// ----------------------------------------------------------------------------
+// Journaux de lancement (logs/<slug>.log) : un fichier par jeu, alimenté en
+// ajoutant stdout/stderr du lanceur Proton/Wine/Wine + un en-tête décrivant
+// l'environnement (version du lanceur, distribution + version, Proton utilisé).
+// ----------------------------------------------------------------------------
+
+/// Fichier de log d'un préfixe : `<racine>/prefixes/<slug>` → `<racine>/logs/<slug>.log`.
+pub fn log_path_for_prefix(prefix_dir: &Path) -> Option<PathBuf> {
+    let root = prefix_dir.parent()?.parent()?;
+    let name = prefix_dir.file_name()?;
+    Some(root.join("logs").join(format!("{}.log", name.to_string_lossy())))
+}
+
+/// Ajoute `text` à la fin du log du préfixe (crée le dossier logs/ au besoin).
+pub fn append_log(prefix_dir: &Path, text: &str) {
+    let Some(log) = log_path_for_prefix(prefix_dir) else { return };
+    if let Some(parent) = log.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) {
+        use std::io::Write;
+        let _ = f.write_all(text.as_bytes());
+        let _ = f.flush();
+    }
+}
+
+/// Redirige stdout + stderr de `cmd` en ajout au log du préfixe. Retourne false
+/// si le fichier n'a pas pu être ouvert (le processus tourne alors sans log).
+pub fn redirect_to_log(cmd: &mut Command, prefix_dir: &Path) -> bool {
+    let Some(log) = log_path_for_prefix(prefix_dir) else { return false };
+    if let Some(parent) = log.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&log) else {
+        return false;
+    };
+    let Ok(f2) = f.try_clone() else { return false };
+    cmd.stdout(std::process::Stdio::from(f));
+    cmd.stderr(std::process::Stdio::from(f2));
+    true
+}
+
+/// Description de la distribution et de sa version, lue dans /etc/os-release.
+pub fn distro_info() -> String {
+    let raw = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let get = |key: &str| -> Option<String> {
+        raw.lines().find_map(|l| {
+            l.strip_prefix(&format!("{}=", key))
+                .map(|v| v.trim().trim_matches('"').to_string())
+        })
+    };
+    let pretty = get("PRETTY_NAME");
+    let id = get("ID");
+    let ver = get("VERSION_ID").or_else(|| get("VERSION"));
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(p) = pretty {
+        parts.push(p);
+    } else if let Some(i) = &id {
+        parts.push(i.clone());
+    }
+    if let Some(v) = ver {
+        if !parts.iter().any(|p| p.contains(&v)) {
+            parts.push(format!("version {}", v));
+        }
+    }
+    if let Some(i) = id {
+        if !parts.iter().any(|p| p.to_lowercase().contains(&i.to_lowercase())) {
+            parts.push(format!("id {}", i));
+        }
+    }
+    if let Ok(k) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
+        let k = k.trim();
+        if !k.is_empty() {
+            parts.push(format!("noyau {}", k));
+        }
+    }
+    if parts.is_empty() {
+        "distribution inconnue".to_string()
+    } else {
+        parts.join(" — ")
+    }
+}
+
+/// Version d'un Proton (fichier `version` du dossier du tool, sinon nom du dossier).
+fn proton_version(proton: &Path) -> String {
+    if proton.to_str() == Some("/usr/bin/flatpak") {
+        return "Proton via flatpak (com.valvesoftware.Steam)".to_string();
+    }
+    if let Some(dir) = proton.parent() {
+        if let Ok(txt) = std::fs::read_to_string(dir.join("version")) {
+            if let Some(line) = txt.lines().map(str::trim).find(|l| !l.is_empty()) {
+                return line.to_string();
+            }
+        }
+        if let Some(name) = dir.file_name() {
+            return name.to_string_lossy().into_owned();
+        }
+    }
+    proton.display().to_string()
+}
+
+/// En-tête écrit dans le log à chaque lancement : date, version du lanceur,
+/// distribution et version du système, moteur (Proton/Wine) et chemins.
+pub fn log_header(exe: &Path, prefix_dir: &Path, proton: Option<&Path>, wine: Option<&Path>) -> String {
+    let now = Command::new("date")
+        .arg("+%Y-%m-%d %H:%M:%S %Z")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    let mut s = String::new();
+    s.push_str("\n============================================================\n");
+    s.push_str(&format!("Lancement       : {}\n", now));
+    s.push_str(&format!("Copy Launcher   : version {}\n", crate::config::VERSION));
+    s.push_str(&format!("Distribution    : {}\n", distro_info()));
+    s.push_str(&format!("Jeu             : {}\n", exe.display()));
+    s.push_str(&format!("Préfixe         : {}\n", prefix_dir.display()));
+    if let Some(p) = proton {
+        s.push_str(&format!("Proton          : {} ({})\n", proton_version(p), p.display()));
+    } else if let Some(w) = wine {
+        s.push_str(&format!("Wine            : {} ({})\n", w.display(), "aucun Proton trouvé"));
+    } else {
+        s.push_str("Moteur          : aucun Proton ni Wine trouvé\n");
+    }
+    s.push_str("============================================================\n");
+    s
+}
+
 /// Lance un jeu avec son préfixe dédié (Proton prioritaire, sinon Wine).
 /// Retourne le pid du processus enfant.
 pub fn launch(root: &crate::config::AppRoot, game: &crate::config::Game) -> Result<u32> {
     let prefix_dir = root.game_prefix(&game.exe);
+    // Refuse un second lancement du même jeu (processus déjà présent dans son préfixe).
+    if game_process_running(&prefix_dir, &game.exe) {
+        anyhow::bail!(
+            "« {} » est déjà lancé — ferme-le (ou bouton « Arrêter ») avant de le relancer.",
+            game.name
+        );
+    }
     create_prefix(&prefix_dir, &game.exe)?;
 
     // --- Synchro des sauvegardes (option « Sync Steam », par jeu) ---
@@ -439,6 +575,10 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>)
         }
         // X11/Wayland : propagate DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR, session
         inherit_display_env(&mut cmd);
+        // log du jeu : en-tête (version du lanceur, distribution, Proton) puis
+        // stdout/stderr du processus Proton/Wine redirigés vers logs/<jeu>.log.
+        append_log(prefix_dir, &log_header(exe, prefix_dir, Some(&proton), None));
+        redirect_to_log(&mut cmd, prefix_dir);
         // groupe de processus dédié : permet l'arrêt forcé de tout l'arbre
         // (proton → wine → jeu) via kill -<pid>.
         #[cfg(unix)]
@@ -473,6 +613,8 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>)
             cmd.env("DXVK_CONFIG_FILE", c);
         }
         inherit_display_env(&mut cmd);
+        append_log(prefix_dir, &log_header(exe, prefix_dir, None, Some(&wine)));
+        redirect_to_log(&mut cmd, prefix_dir);
         #[cfg(unix)]
         cmd.process_group(0);
         let child = cmd.spawn().context("spawn wine")?;

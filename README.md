@@ -7,11 +7,19 @@ Lanceur de jeux Windows (`.exe`) pour Linux, en GTK4 (gtk-rs) :
 - téléchargement automatique des trainers FLiNG (flingtrainer.us) ;
 - installation de WeMod (login partagé entre les jeux) ;
 - synchronisation des sauvegardes avec le préfixe Steam du jeu ;
+- **journal de lancement par jeu** (menu **⚙ Options → 📜 Log**) : sortie Proton/Wine,
+  version de Copy Launcher, distribution + version et Proton utilisé, avec bouton pour
+  copier le tout dans le presse-papier ;
+- **un seul lancement à la fois par jeu** (refus si le jeu tourne déjà dans son préfixe) ;
+- **barre d'activité** (progression indéterminée + spinner) pendant le premier lancement
+  de WeMod (préparation .NET du préfixe, plusieurs minutes) ;
+- **popup de nouvelle version** avec commandes copiables pour mettre à jour via eopkg,
+  deb et rpm ;
 - **dossier de données configurable** : par défaut `~/.copy_launcher` (dossier caché du dossier personnel), déplaçable depuis l'interface.
 
 ## Dossier de données
 
-Contient `games.json`, `prefixes/`, `trainers/`, `wemod/` (et `bin/`, `LISEZMO.txt` dans la distribution portable).
+Contient `games.json`, `prefixes/`, `trainers/`, `wemod/`, `logs/` (un journal de lancement par jeu) et `bin/`, `LISEZMO.txt` dans la distribution portable.
 
 Ordre de détection au lancement :
 
@@ -38,20 +46,20 @@ copy_launcher --check-update                   # vérifie s'il existe une nouvel
 Solus :
 
 ```sh
-sudo eopkg -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.8/copy_launcher-1.1.8-1-1-x86_64.eopkg
+sudo eopkg -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.9/copy_launcher-1.1.9-1-1-x86_64.eopkg
 ```
 
 Debian/Ubuntu :
 
 ```sh
-curl -fsSL -O https://github.com/papycopy/copy_launcher/releases/download/v1.1.8/copy_launcher_1.1.8-1_amd64.deb
-sudo apt install ./copy_launcher_1.1.8-1_amd64.deb
+curl -fsSL -O https://github.com/papycopy/copy_launcher/releases/download/v1.1.9/copy_launcher_1.1.9-1_amd64.deb
+sudo apt install ./copy_launcher_1.1.9-1_amd64.deb
 ```
 
 Fedora/RHEL/openSUSE :
 
 ```sh
-sudo dnf -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.8/copy_launcher-1.1.8-1.x86_64.rpm
+sudo dnf -y install https://github.com/papycopy/copy_launcher/releases/download/v1.1.9/copy_launcher-1.1.9-1.x86_64.rpm
 ```
 
 Dépendance : GTK4 (`libgtk-4` sur Solus, `libgtk-4-1` sur Debian, `gtk4` sur Fedora).
