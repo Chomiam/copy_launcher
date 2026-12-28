@@ -62,26 +62,18 @@ fn is_steam_junk(name: &str) -> bool {
         || n.contains("steam client")
 }
 
+/// Jeu Steam installé en version Linux native (sans exécutable Windows `.exe`),
+/// affiché à titre informatif dans la recherche afin d'expliquer pourquoi il
+/// faut activer Proton dans Steam pour utiliser des trainers Windows.
+#[derive(Debug, Clone)]
+pub struct NativeLinuxSteamGame {
+    pub name: String,
+    pub dir: PathBuf,
+}
+
 fn scan_steam() -> Vec<FoundGame> {
     let mut out = Vec::new();
-    let Some(h) = home() else { return out };
-    let mut libs: Vec<PathBuf> = Vec::new();
-    let default_lib = h.join(".local/share/Steam");
-    // bibliothèques supplémentaires déclarées dans libraryfolders.vdf
-    if let Ok(txt) = std::fs::read_to_string(default_lib.join("steamapps/libraryfolders.vdf")) {
-        for line in txt.lines() {
-            if let Some(p) = vdf_value(line, "path") {
-                let lib = PathBuf::from(p);
-                if lib.join("steamapps").is_dir() && !libs.contains(&lib) {
-                    libs.push(lib);
-                }
-            }
-        }
-    }
-    if default_lib.join("steamapps").is_dir() && !libs.contains(&default_lib) {
-        libs.push(default_lib);
-    }
-    for lib in libs {
+    for lib in crate::prefix::steam_libraries() {
         let steamapps = lib.join("steamapps");
         let Ok(rd) = std::fs::read_dir(&steamapps) else { continue };
         for e in rd.flatten() {
@@ -98,6 +90,40 @@ fn scan_steam() -> Vec<FoundGame> {
             }
         }
     }
+    out
+}
+
+/// Détecte les jeux Steam présents dans `steamapps/` qui ont été téléchargés
+/// sous forme de dépôt Linux natif (ELF, sans aucun `.exe` Windows).
+pub fn scan_steam_linux_native() -> Vec<NativeLinuxSteamGame> {
+    let mut out = Vec::new();
+    let mut seen_dirs: Vec<PathBuf> = Vec::new();
+    for lib in crate::prefix::steam_libraries() {
+        let steamapps = lib.join("steamapps");
+        let Ok(rd) = std::fs::read_dir(&steamapps) else { continue };
+        for e in rd.flatten() {
+            let fname = e.file_name().to_string_lossy().to_string();
+            if !fname.starts_with("appmanifest_") || !fname.ends_with(".acf") { continue; }
+            let Ok(txt) = std::fs::read_to_string(e.path()) else { continue };
+            let name = txt.lines().filter_map(|l| vdf_value(l, "name")).next()
+                .unwrap_or_default().trim().to_string();
+            let installdir = txt.lines().filter_map(|l| vdf_value(l, "installdir")).next().unwrap_or_default();
+            if name.is_empty() || installdir.is_empty() || is_steam_junk(&name) { continue; }
+            let gdir = steamapps.join("common").join(&installdir);
+            if !gdir.is_dir() || best_exe(&gdir, &name).is_some() {
+                continue;
+            }
+            // Vérifie que le dossier contient bien des fichiers installés (pas un dossier vide)
+            let has_files = std::fs::read_dir(&gdir)
+                .map(|mut d| d.next().is_some())
+                .unwrap_or(false);
+            if has_files && !seen_dirs.contains(&gdir) {
+                seen_dirs.push(gdir.clone());
+                out.push(NativeLinuxSteamGame { name, dir: gdir });
+            }
+        }
+    }
+    out.sort_by_key(|a| a.name.to_lowercase());
     out
 }
 

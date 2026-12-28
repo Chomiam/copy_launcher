@@ -11,31 +11,101 @@ use anyhow::{Context, Result};
 use std::os::unix::process::CommandExt;
 
 
+/// Racines d'installation Steam possibles sur Linux : standard (`~/.local/share/Steam`),
+/// Debian/Ubuntu/Mint/Zorin (`~/.steam/debian-installation`, `~/.steam/steam`, `~/.steam/root`),
+/// Flatpak (`~/.var/app/com.valvesoftware.Steam/...`) et Snap (`~/snap/steam/common/...`).
+/// Dédupliquées par chemin canonique pour éviter de parcourir plusieurs fois les liens symboliques.
+pub fn steam_roots() -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut seen_canon: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !p.is_dir() {
+            return;
+        }
+        let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if !seen_canon.contains(&canon) {
+            seen_canon.push(canon.clone());
+            out.push(canon);
+        }
+    };
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(&home);
+        for rel in [
+            ".local/share/Steam",
+            ".steam/debian-installation",
+            ".steam/steam",
+            ".steam/root",
+            "snap/steam/common/.local/share/Steam",
+            "snap/steam/common/.steam/steam",
+            ".var/app/com.valvesoftware.Steam/.local/share/Steam",
+            ".var/app/com.valvesoftware.Steam/.steam/steam",
+            ".var/home/.local/share/Steam",
+        ] {
+            push(h.join(rel));
+        }
+    }
+    out
+}
+
+/// Toutes les bibliothèques Steam (dossiers contenant `steamapps/`), découvertes
+/// depuis toutes les racines Steam et leurs fichiers `libraryfolders.vdf`.
+pub fn steam_libraries() -> Vec<PathBuf> {
+    let mut libs: Vec<PathBuf> = Vec::new();
+    let mut seen_canon: Vec<PathBuf> = Vec::new();
+    let mut push_lib = |p: PathBuf| {
+        if !p.join("steamapps").is_dir() {
+            return;
+        }
+        let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if !seen_canon.contains(&canon) {
+            seen_canon.push(canon.clone());
+            libs.push(canon);
+        }
+    };
+
+    let roots = steam_roots();
+    for root in &roots {
+        for vdf_rel in ["steamapps/libraryfolders.vdf", "config/libraryfolders.vdf"] {
+            if let Ok(txt) = std::fs::read_to_string(root.join(vdf_rel)) {
+                for line in txt.lines() {
+                    if let Some(p) = extract_vdf_path(line) {
+                        push_lib(PathBuf::from(p));
+                    }
+                }
+            }
+        }
+        push_lib(root.clone());
+    }
+    libs
+}
+
+fn extract_vdf_path(line: &str) -> Option<String> {
+    let pat = "\"path\"";
+    let idx = line.find(pat)? + pat.len();
+    let rest = &line[idx..];
+    let start = rest.find('"')? + 1;
+    let rest2 = &rest[start..];
+    let end = rest2.find('"')?;
+    Some(rest2[..end].replace("\\\\", "\\"))
+}
+
 /// Chemin d'installation Steam à donner à Proton
 /// (STEAM_COMPAT_CLIENT_INSTALL_PATH). Si Steam n'est pas installé, on donne
 /// un dossier temporaire vide — proton a besoin de la variable pour fonctionner.
 pub fn steam_install_path() -> PathBuf {
-    let mut cands = vec![
-        // Steam « utilisateur » en premier : sur un poste où l'installation
-        // complète vit dans ~/.local/share/Steam (avec compatibilitytools.d et
-        // les tools GE/UMU), on doit donner ce chemin à Proton — un /usr/share/steam
-        // vide ne fournirait ni outils de compatibilité ni configuration.
-    ];
+    if let Some(root) = steam_roots().into_iter().next() {
+        return root;
+    }
+    let sys = PathBuf::from("/usr/share/steam");
+    if sys.join("steamapps").is_dir() || sys.exists() {
+        return sys;
+    }
     if let Ok(home) = std::env::var("HOME") {
-        cands.push(PathBuf::from(&home).join(".local/share/Steam"));
-        cands.push(PathBuf::from(&home).join(".steam/steam"));
-        cands.push(PathBuf::from(&home).join(".var/home/.local/share/Steam"));
+        let fp = PathBuf::from(&home).join(".var/lib/flatpak/exports");
+        if fp.exists() {
+            return fp;
+        }
     }
-    // chemins système après, mais seulement s'ils contiennent un steamapps/
-    cands.push(PathBuf::from("/usr/share/steam"));
-    if let Ok(home) = std::env::var("HOME") {
-        cands.push(PathBuf::from(&home).join(".var/lib/flatpak/exports"));
-    }
-    for c in &cands {
-        if c.exists() { return c.clone(); }
-    }
-    // repli : dossier temporaire (Proton s'en fiche, il faut surtout que la
-    // variable existe)
     PathBuf::from("/tmp")
 }
 
@@ -60,20 +130,70 @@ fn looks_like_proton(p: &Path) -> bool {
     head.contains("steam_compat_data_path") || head.contains("wine")
 }
 
-/// Trouve le binaire `proton` (tools Steam puis PATH puis chemins classiques)
-pub fn find_proton() -> Option<PathBuf> {
-    // 0) même proton que celui qui rend pour ce jeu sur Steam : un tool
-    // CachyOS dans compatibilitytools.d (dxgi natif DXVK ~5.26 Mo → le présent
-    // borderless rend sous X11, contrairement au dxgi de Proton Experimental).
-    // On parcourt compatibilitytools.d et on préfère les tools dont le nom
-    // contient « cachyos » (insensible à la casse), quel que soit l'outil exact.
+/// Dossiers `compatibilitytools.d` possibles sur le système (toutes racines Steam).
+fn compat_tools_dirs() -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for root in steam_roots() {
+        let d = root.join("compatibilitytools.d");
+        if d.is_dir() && !dirs.contains(&d) {
+            dirs.push(d);
+        }
+    }
     if let Ok(home) = std::env::var("HOME") {
-        let ctdir = PathBuf::from(&home).join(".local/share/Steam/compatibilitytools.d");
+        let extra = PathBuf::from(&home).join(".local/share/Steam/compatibilitytools.d");
+        if extra.is_dir() {
+            let c = extra.canonicalize().unwrap_or(extra);
+            if !dirs.contains(&c) {
+                dirs.push(c);
+            }
+        }
+    }
+    dirs
+}
+
+/// Tous les dossiers `Proton*/proton` présents dans `<steamlib>/steamapps/common/`.
+/// Triés pour privilégier Proton Experimental, puis les versions numérotées récentes.
+fn steam_common_protons() -> Vec<PathBuf> {
+    let mut found: Vec<(i32, String, PathBuf)> = Vec::new();
+    for lib in steam_libraries() {
+        let common = lib.join("steamapps/common");
+        let Ok(rd) = std::fs::read_dir(&common) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let low = name.to_lowercase();
+            if !low.starts_with("proton") {
+                continue;
+            }
+            let p = e.path().join("proton");
+            if looks_like_proton(&p) {
+                let prio = if low.contains("experimental") {
+                    0
+                } else if low.contains("hotfix") {
+                    1
+                } else {
+                    2
+                };
+                found.push((prio, low, p));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    let mut out = Vec::new();
+    for (_, _, p) in found {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// Trouve le binaire `proton` (tools Steam puis PATH puis bibliothèques Steam)
+pub fn find_proton() -> Option<PathBuf> {
+    // 0) tools custom dans compatibilitytools.d (CachyOS en priorité, puis GE-Proton, etc.)
+    for ctdir in compat_tools_dirs() {
         if let Ok(tools) = std::fs::read_dir(&ctdir) {
-            // NB : on garde le nom ORIGINAL du dossier pour construire le chemin —
-            // le passer en minuscules cassait la détection sur les filesystems
-            // sensibles à la casse (« Proton-CachyOS Latest » ≠ « proton-cachyos
-            // latest »), et le lancement tombait sur un homonyme pip du PATH.
             let mut names: Vec<(String, String)> = tools
                 .flatten()
                 .map(|t| {
@@ -81,15 +201,20 @@ pub fn find_proton() -> Option<PathBuf> {
                     let lower = orig.to_lowercase();
                     (orig, lower)
                 })
-                .filter(|(_, lower)| lower.contains("cachyos"))
                 .collect();
             names.sort_by(|a, b| {
-                // « slr » (le tool qui correspond au préfixe actif et rend sous X11)
-                // en tête, puis « latest »/« new », puis les datés
                 let rank = |s: &str| {
-                    if s.contains("slr") { 0 } else if s.contains("latest") || s.contains("new") { 1 } else { 2 }
+                    if s.contains("cachyos") && s.contains("slr") {
+                        0
+                    } else if s.contains("cachyos") {
+                        1
+                    } else if s.contains("ge-proton") || s.contains("proton-ge") {
+                        2
+                    } else {
+                        3
+                    }
                 };
-                rank(&a.1).cmp(&rank(&b.1)).then(a.1.cmp(&b.1))
+                rank(&a.1).cmp(&rank(&b.1)).then_with(|| b.1.cmp(&a.1))
             });
             for (orig, _) in &names {
                 let p = ctdir.join(orig).join("proton");
@@ -111,16 +236,14 @@ pub fn find_proton() -> Option<PathBuf> {
             }
         }
     }
-    // 2) chemins classiques Steam
-    let mut candidates = vec![PathBuf::from("/usr/bin/proton")];
-    if let Ok(home) = std::env::var("HOME") {
-        candidates.push(
-            PathBuf::from(&home)
-                .join(".local/share/Steam/steamapps/common/Proton - Experimental/proton"),
-        );
+    // 2) chemins système + toutes les installations Proton dans steamapps/common
+    //    (couvre ~/.steam/debian-installation, ~/.local/share/Steam, Flatpak, Snap, disques externes)
+    let usr_proton = PathBuf::from("/usr/bin/proton");
+    if looks_like_proton(&usr_proton) {
+        return Some(usr_proton);
     }
-    for p in &candidates {
-        if looks_like_proton(p) { return Some(p.clone()); }
+    if let Some(p) = steam_common_protons().into_iter().next() {
+        return Some(p);
     }
 
     // 3) Proton via flatpak
@@ -144,42 +267,52 @@ pub fn find_proton() -> Option<PathBuf> {
     None
 }
 
+/// Identifiant d'application Flatpak fournissant Wine, s'il y en a un installé.
+fn find_wine_flatpak_app() -> Option<&'static str> {
+    const FLATPAKS: [&str; 2] = ["org.winehq.Wine", "com.github.Matias_winehq"];
+    if !Path::new("/usr/bin/flatpak").exists() {
+        return None;
+    }
+    let out = Command::new("/usr/bin/flatpak")
+        .args(["list", "--app", "--columns=application"])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let apps = String::from_utf8_lossy(&out.stdout).to_lowercase();
+    for app in FLATPAKS {
+        let needle = app.to_lowercase();
+        if apps.lines().any(|l| l.trim() == needle) || apps.contains(&needle) {
+            return Some(app);
+        }
+    }
+    None
+}
+
 /// Trouve wine : binaire natif (PATH ou /usr/bin/wine) OU via flatpak.
 /// Sur Bazzite/SteamOS wine n'existe souvent que dans org.winehq.Wine ; le bin
 /// retourné est alors /usr/bin/flatpak, et `run_prefixed` lui passe les args
-/// `run org.winehq.Wine <exe>` (même logique que Proton flatpak).
+/// `run <app_id> <exe>` (même logique que Proton flatpak).
 pub fn find_wine() -> Option<PathBuf> {
-    let mut cands = vec![PathBuf::from("/usr/bin/wine")];
-    if let Some(out) = Command::new("sh")
-        .arg("-c")
-        .arg("command -v wine")
-        .output()
-        .ok()
-    {
-        if out.status.success() {
-            let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            if !line.is_empty() { cands.push(PathBuf::from(line)); }
-        }
-    }
-    for c in &cands {
-        if c.exists() { return Some(c.clone()); }
-    }
-    // flatpak : Bazzite/SteamOS peuvent n'avoir wine que via org.winehq.Wine
-    let flatpaks = ["org.winehq.Wine", "com.github.Matias_winehq"];
-    if PathBuf::from("/usr/bin/flatpak").exists() {
-        if let Some(out) = Command::new("/usr/bin/flatpak")
-            .arg("list")
-            .arg("--app")
-            .arg("--columns=name")
-            .output().ok()
-        {
-            let apps = String::from_utf8_lossy(&out.stdout).to_lowercase();
-            for name in &flatpaks {
-                if apps.contains(name) {
-                    return Some(PathBuf::from("/usr/bin/flatpak"));
-                }
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(':') {
+            if dir.is_empty() {
+                continue;
+            }
+            let cand = Path::new(dir).join("wine");
+            if cand.is_file() {
+                return Some(cand);
             }
         }
+    }
+    let usr_wine = PathBuf::from("/usr/bin/wine");
+    if usr_wine.is_file() {
+        return Some(usr_wine);
+    }
+    // flatpak : Bazzite/SteamOS peuvent n'avoir wine que via org.winehq.Wine
+    if find_wine_flatpak_app().is_some() {
+        return Some(PathBuf::from("/usr/bin/flatpak"));
     }
     None
 }
@@ -469,9 +602,11 @@ fn inherit_display_env(cmd: &mut Command) {
         if xorg_listening_on(0) {
             cmd.env("DISPLAY", ":0");
         } else if let Some(uid) = user_uid() {
-            // pas de serveur X11 sur :0 → poste Wayland sans session graphique ?
-            let p = PathBuf::from(format!("/run/user/{}/bus", uid));
-            if p.exists() { cmd.env("XDG_RUNTIME_DIR", &p); }
+            // pas de serveur X11 sur :0 → dossier runtime utilisateur (/run/user/<uid>)
+            let runtime_dir = PathBuf::from(format!("/run/user/{}", uid));
+            if runtime_dir.is_dir() {
+                cmd.env("XDG_RUNTIME_DIR", &runtime_dir);
+            }
         }
     }
 
@@ -523,12 +658,7 @@ fn inherit_display_env(cmd: &mut Command) {
 
 /// Détecte si un serveur Xorg écoute sur le display donné (:0).
 fn xorg_listening_on(display: u32) -> bool {
-    Command::new("sh")
-        .arg("-c")
-        .arg(&format!("test -f /tmp/.X{}-lock", display))
-        .output().ok()
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+    Path::new(&format!("/tmp/.X{}-lock", display)).is_file()
 }
 
 /// Cherche un socket Wayland accessible (WAYLAND_DISPLAY typiquement wayland-0).
@@ -541,13 +671,58 @@ fn find_wayland_display() -> Option<String> {
     None
 }
 
-/// UID de l'utilisateur courant (via `id -u`) pour XDG_RUNTIME_DIR.
+/// UID de l'utilisateur courant (lu depuis /proc/self/status sans sous-shell).
 fn user_uid() -> Option<u32> {
-    Command::new("sh")
-        .arg("-c")
-        .arg("id -u")
-        .output().ok()
+    if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Uid:") {
+                if let Some(first) = rest.split_whitespace().next() {
+                    if let Ok(uid) = first.parse::<u32>() {
+                        return Some(uid);
+                    }
+                }
+            }
+        }
+    }
+    Command::new("id")
+        .arg("-u")
+        .output()
+        .ok()
         .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok())
+}
+
+/// Récolte le processus enfant en arrière-plan dès qu'il se termine pour éviter
+/// l'accumulation de processus zombies (`<defunct>`).
+fn spawn_and_reap(mut cmd: Command, ctx: &'static str) -> Result<u32> {
+    let mut child = cmd.spawn().context(ctx)?;
+    let pid = child.id();
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(pid)
+}
+
+/// Construit la valeur finale de WINEDLLOVERRIDES sans écraser celle de l'utilisateur.
+fn compose_dll_overrides(for_proton: bool, old_clr: bool) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    let inherited = std::env::var("WINEDLLOVERRIDES")
+        .ok()
+        .map(|s| s.trim().trim_end_matches(';').to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(inh) = inherited {
+        parts.push(inh);
+        if for_proton {
+            parts.push("d3d11=n;d3d9=n;d3d10core=n;dxgi=n".to_string());
+        }
+    }
+    if old_clr {
+        parts.push("*mscoree=b".to_string());
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(";"))
+    }
 }
 
 /// Écrit le `dxvk.conf` d'un préfixe (DXVK_CONFIG_FILE lu par dxgi/d3d11/vkd3d).
@@ -623,19 +798,7 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>,
         // setup du préfixe (dxgi builtin au lieu de dxgi natif DXVK), ce qui
         // bascule le rendu sur wined3d et casse l'affichage. Les overrides ne
         // sont poussés que s'il y en avait déjà un à conservé.
-        if std::env::var("WINEDLLOVERRIDES").is_ok() {
-            cmd.env("WINEDLLOVERRIDES", "d3d11=n;d3d9=n;d3d10core=n;dxgi=n");
-        }
-        // .NET 2.0/1.x (ex. le bootstrapper WinForms « Control Launcher ») :
-        // le mscoree natif de .NET 4.8 forcé pour WeMod ne peut pas exécuter
-        // ces applis (stack overflow au démarrage) ; forcer le mscoree builtin
-        // (Wine Mono) pour CE processus seulement, sans toucher au préfixe.
-        if exe_targets_old_clr(exe) {
-            let mut ov = std::env::var("WINEDLLOVERRIDES").unwrap_or_default();
-            if !ov.trim().is_empty() {
-                ov.push(';');
-            }
-            ov.push_str("*mscoree=b");
+        if let Some(ov) = compose_dll_overrides(true, exe_targets_old_clr(exe)) {
             cmd.env("WINEDLLOVERRIDES", ov);
         }
         // X11/Wayland : propagate DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR, session
@@ -648,8 +811,7 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>,
         // (proton → wine → jeu) via kill -<pid>.
         #[cfg(unix)]
         cmd.process_group(0);
-        let child = cmd.spawn().context("spawn proton run")?;
-        return Ok(child.id());
+        return spawn_and_reap(cmd, "spawn proton run");
     }
 
     // --- avec Wine ---
@@ -657,8 +819,9 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>,
         let mut cmd = Command::new(&wine);
         if wine.to_str() == Some("/usr/bin/flatpak") {
             // Wine hébergé par flatpak (Bazzite / SteamOS)
+            let app_id = find_wine_flatpak_app().unwrap_or("org.winehq.Wine");
             cmd.arg("run")
-                .arg("org.winehq.Wine")
+                .arg(app_id)
                 .arg(exe);
         } else {
             cmd.arg(exe);
@@ -679,12 +842,7 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>,
         if let Some(ref c) = dxvk_conf {
             cmd.env("DXVK_CONFIG_FILE", c);
         }
-        if exe_targets_old_clr(exe) {
-            let mut ov = std::env::var("WINEDLLOVERRIDES").unwrap_or_default();
-            if !ov.trim().is_empty() {
-                ov.push(';');
-            }
-            ov.push_str("*mscoree=b");
+        if let Some(ov) = compose_dll_overrides(false, exe_targets_old_clr(exe)) {
             cmd.env("WINEDLLOVERRIDES", ov);
         }
         inherit_display_env(&mut cmd);
@@ -692,8 +850,7 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>,
         redirect_to_log(&mut cmd, prefix_dir);
         #[cfg(unix)]
         cmd.process_group(0);
-        let child = cmd.spawn().context("spawn wine")?;
-        return Ok(child.id());
+        return spawn_and_reap(cmd, "spawn wine");
     }
 
     anyhow::bail!(
@@ -724,18 +881,21 @@ fn exe_targets_old_clr(exe: &Path) -> bool {
 }
 
 /// Tous les Proton valides trouvés (tools Steam d'abord, puis PATH, puis
-/// chemins classiques) — pour le menu de sélection par jeu.
+/// toutes les bibliothèques Steam) — pour le menu de sélection par jeu.
 pub fn list_proton() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut add = |p: PathBuf| {
-        if looks_like_proton(&p) && !out.contains(&p) {
-            out.push(p);
+        if looks_like_proton(&p) {
+            let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+            if !out.iter().any(|x| x.canonicalize().unwrap_or_else(|_| x.clone()) == canon) {
+                out.push(p);
+            }
         }
     };
-    if let Ok(home) = std::env::var("HOME") {
-        let ctdir = PathBuf::from(&home).join(".local/share/Steam/compatibilitytools.d");
+    for ctdir in compat_tools_dirs() {
         if let Ok(tools) = std::fs::read_dir(&ctdir) {
-            let mut names: Vec<String> = tools.flatten()
+            let mut names: Vec<String> = tools
+                .flatten()
                 .map(|t| t.file_name().to_string_lossy().to_string())
                 .collect();
             names.sort();
@@ -753,9 +913,8 @@ pub fn list_proton() -> Vec<PathBuf> {
         }
     }
     add(PathBuf::from("/usr/bin/proton"));
-    if let Ok(home) = std::env::var("HOME") {
-        add(PathBuf::from(&home)
-            .join(".local/share/Steam/steamapps/common/Proton - Experimental/proton"));
+    for p in steam_common_protons() {
+        add(p);
     }
     out
 }

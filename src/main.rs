@@ -1,10 +1,13 @@
 mod config;
 mod deps;
 mod library;
+mod metadata;
 mod prefix;
 mod sync;
 mod trainer;
 mod ui;
+mod ui_metadata;
+mod ui_update;
 mod update;
 mod wemod;
 

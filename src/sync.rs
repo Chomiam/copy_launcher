@@ -115,21 +115,24 @@ pub fn detect_save_folders(pfx: &Path) -> Vec<String> {
 /// Convertit un chemin Windows (variante PCGamingWiki `%LOCALAPPDATA%\…`) en
 /// chemin relatif à un préfixe Proton. None si ce n'est pas un chemin de
 /// dossier convertible (registre, chemin d'installation, etc.).
+/// Utilise une comparaison ASCII directe pour éviter tout décalage d'index UTF-8.
 pub fn convert_windows_path(s: &str) -> Option<String> {
     let s = s.trim().replace('\\', "/");
-    let low = s.to_lowercase();
     let user = "drive_c/users/steamuser";
-    let (plen, base): (usize, &str) = if low.starts_with("%localappdata%") {
-        ("%localappdata%".len(), "AppData/Local")
-    } else if low.starts_with("%appdata%") {
-        ("%appdata%".len(), "AppData/Roaming")
-    } else if low.starts_with("%userprofile%") {
-        ("%userprofile%".len(), "")
-    } else {
-        return None;
-    };
+    const PREFIXES: [(&str, &str); 3] = [
+        ("%localappdata%", "AppData/Local"),
+        ("%appdata%", "AppData/Roaming"),
+        ("%userprofile%", ""),
+    ];
+    let (plen, base) = PREFIXES.iter().find_map(|&(pfx, mapped)| {
+        s.get(..pfx.len())
+            .filter(|head| head.eq_ignore_ascii_case(pfx))
+            .map(|_| (pfx.len(), mapped))
+    })?;
     let rest = s[plen..].trim_start_matches('/');
-    if rest.is_empty() { return None; }
+    if rest.is_empty() {
+        return None;
+    }
     Some(if base.is_empty() {
         format!("{}/{}", user, rest)
     } else {
@@ -173,25 +176,33 @@ fn extract_section(wikitext: &str, needle: &str) -> String {
 
 /// Tous les chemins Windows `%LOCALAPPDATA%` / `%APPDATA%` / `%USERPROFILE%`
 /// présents dans un texte (best effort, jusqu'au premier espace ou `|`).
+/// Recherche ASCII insensible à la casse directement sur les octets de `text`
+/// pour ne jamais paniquer si `to_lowercase()` changeait la longueur UTF-8.
 fn extract_windows_paths(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let markers = ["%LOCALAPPDATA%", "%APPDATA%", "%USERPROFILE%"];
-    let low = text.to_lowercase();
+    let markers = ["%localappdata%", "%appdata%", "%userprofile%"];
+    let bytes = text.as_bytes();
     for m in markers {
-        let mut start = 0;
-        while start < low.len() {
-            match low[start..].find(m) {
-                Some(idx) => {
-                    let abs = start + idx;
-                    let rest = &text[abs..];
-                    let end = rest
-                        .find(|c: char| c.is_whitespace() || c == '|')
-                        .unwrap_or(rest.len());
-                    let path = rest[..end].to_string();
-                    if !out.contains(&path) { out.push(path); }
-                    start = abs + m.len();
+        let mlen = m.len();
+        if bytes.len() < mlen {
+            continue;
+        }
+        let mut pos = 0;
+        while pos + mlen <= bytes.len() {
+            if bytes[pos..pos + mlen].eq_ignore_ascii_case(m.as_bytes())
+                && text.is_char_boundary(pos)
+            {
+                let rest = &text[pos..];
+                let end = rest
+                    .find(|c: char| c.is_whitespace() || c == '|' || c == '<' || c == '{' || c == '}')
+                    .unwrap_or(rest.len());
+                let path = rest[..end].trim_end_matches(['\'', '"', ',', ';']).to_string();
+                if !path.is_empty() && !out.contains(&path) {
+                    out.push(path);
                 }
-                None => break,
+                pos += mlen;
+            } else {
+                pos += 1;
             }
         }
     }
@@ -246,12 +257,47 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Résout un chemin relatif de sauvegarde (`drive_c/users/<user>/...`) dans un
+/// préfixe donné : si le préfixe est un préfixe Wine pur (où l'utilisateur est
+/// `$USER` et non `steamuser`), remplace automatiquement l'utilisateur absent
+/// par le dossier utilisateur réel du préfixe.
+fn resolve_save_path_in_pfx(pfx: &Path, rel: &str) -> PathBuf {
+    let direct = pfx.join(rel);
+    if direct.exists() {
+        return direct;
+    }
+    if let Some(after_users) = rel.strip_prefix("drive_c/users/") {
+        if let Some((_orig_user, tail)) = after_users.split_once('/') {
+            let users_dir = pfx.join("drive_c/users");
+            if let Ok(rd) = std::fs::read_dir(&users_dir) {
+                let mut real_users: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.is_dir()
+                            && !p
+                                .file_name()
+                                .map(|n| n.to_string_lossy().eq_ignore_ascii_case("Public"))
+                                .unwrap_or(true)
+                    })
+                    .collect();
+                real_users.sort();
+                if let Some(u) = real_users.into_iter().next() {
+                    return u.join(tail);
+                }
+            }
+        }
+    }
+    direct
+}
+
 /// Pull : préfixe Steam → préfixe lanceur (avant lancement).
 pub fn sync_pull(steam_pfx: &Path, launcher_pfx: &Path, folders: &[String]) {
     for f in folders {
-        let src = steam_pfx.join(f);
+        let src = resolve_save_path_in_pfx(steam_pfx, f);
         if src.is_dir() {
-            let _ = copy_dir_all(&src, &launcher_pfx.join(f));
+            let dst = resolve_save_path_in_pfx(launcher_pfx, f);
+            let _ = copy_dir_all(&src, &dst);
         }
     }
 }
@@ -259,9 +305,45 @@ pub fn sync_pull(steam_pfx: &Path, launcher_pfx: &Path, folders: &[String]) {
 /// Push : préfixe lanceur → préfixe Steam (après fermeture du jeu).
 pub fn sync_push(steam_pfx: &Path, launcher_pfx: &Path, folders: &[String]) {
     for f in folders {
-        let src = launcher_pfx.join(f);
+        let src = resolve_save_path_in_pfx(launcher_pfx, f);
         if src.is_dir() {
-            let _ = copy_dir_all(&src, &steam_pfx.join(f));
+            let dst = resolve_save_path_in_pfx(steam_pfx, f);
+            let _ = copy_dir_all(&src, &dst);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_windows_paths_handles_unicode_expansion_without_panic() {
+        // 'İ' (U+0130, 2 octets) devient "i\u{307}" (3 octets) avec .to_lowercase()
+        let wiki = "İstanbul İİİ note | %LOCALAPPDATA%\\Remedy\\Control\\Saves | fin";
+        let paths = extract_windows_paths(wiki);
+        assert_eq!(paths, vec!["%LOCALAPPDATA%\\Remedy\\Control\\Saves"]);
+        assert_eq!(
+            convert_windows_path(&paths[0]).as_deref(),
+            Some("drive_c/users/steamuser/AppData/Local/Remedy/Control/Saves")
+        );
+    }
+
+    #[test]
+    fn resolve_save_path_maps_steamuser_to_wine_user() {
+        let pfx = std::env::temp_dir().join(format!("cl_sync_pfx_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pfx);
+        std::fs::create_dir_all(pfx.join("drive_c/users/Public")).unwrap();
+        std::fs::create_dir_all(pfx.join("drive_c/users/axel/AppData/Local")).unwrap();
+
+        let mapped = resolve_save_path_in_pfx(
+            &pfx,
+            "drive_c/users/steamuser/AppData/Local/MyGame/Saved",
+        );
+        assert_eq!(
+            mapped,
+            pfx.join("drive_c/users/axel/AppData/Local/MyGame/Saved")
+        );
+        let _ = std::fs::remove_dir_all(&pfx);
     }
 }

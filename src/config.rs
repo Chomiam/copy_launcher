@@ -21,16 +21,33 @@ impl AppRoot {
     pub fn games_file(&self) -> PathBuf { self.0.join("games.json") }
     /// Dossier des journaux de lancement des jeux.
     pub fn logs_dir(&self) -> PathBuf { self.0.join("logs") }
-    /// Fichier de log d'un jeu (même référence que son préfixe : le slug de
-    /// l'exe, ex. logs/<slug>.log).
+    /// Fichier de log d'un jeu (même référence que son préfixe : la clé de
+    /// l'exe, ex. logs/<key>.log).
     pub fn game_log(&self, exe: &Path) -> PathBuf {
-        let name = slug(&exe.file_stem().unwrap_or_default().to_string_lossy());
+        let name = self.resolve_game_key(exe);
         self.logs_dir().join(format!("{}.log", name))
     }
-    /// préfixe d'un jeu donné (sous-dossier nommé d'après le nom du fichier exe)
+    /// préfixe d'un jeu donné (sous-dossier nommé d'après l'exe, désambiguïsé
+    /// avec le dossier parent si le nom du binaire est générique comme Game.exe)
     pub fn game_prefix(&self, exe: &Path) -> PathBuf {
-        let name = slug(&exe.file_stem().unwrap_or_default().to_string_lossy());
+        let name = self.resolve_game_key(exe);
         self.prefixes().join(name)
+    }
+    /// Clé effective d'un jeu dans cette racine de données : conserve l'ancien
+    /// dossier `<stem>` s'il existe déjà sur le disque (rétrocompatibilité),
+    /// sinon utilise `game_key(exe)` qui évite les collisions sur `Game.exe`…
+    pub fn resolve_game_key(&self, exe: &Path) -> String {
+        let legacy = slug(&exe.file_stem().unwrap_or_default().to_string_lossy());
+        if !legacy.is_empty()
+            && (self.prefixes().join(&legacy).exists()
+                || self.0.join("trainers").join(&legacy).exists())
+        {
+            let candidate = game_key(exe);
+            if candidate != legacy && !self.prefixes().join(&candidate).exists() {
+                return legacy;
+            }
+        }
+        game_key(exe)
     }
     /// Renomme les dossiers dérivés de l'ancien exe (préfixe, trainers, log)
     /// vers ceux du nouveau exe : changer d'exécutable pour un même jeu
@@ -40,8 +57,8 @@ impl AppRoot {
     /// des renommages effectués (vide si rien à faire).
     pub fn rename_game_data(&self, old_exe: &Path, new_exe: &Path) -> Vec<String> {
         let mut done = Vec::new();
-        let old_name = slug(&old_exe.file_stem().unwrap_or_default().to_string_lossy());
-        let new_name = slug(&new_exe.file_stem().unwrap_or_default().to_string_lossy());
+        let old_name = self.resolve_game_key(old_exe);
+        let new_name = game_key(new_exe);
         if old_name.is_empty() || old_name == new_name {
             return done;
         }
@@ -60,6 +77,16 @@ impl AppRoot {
                 self.logs_dir().join(format!("{old_name}.log")),
                 self.logs_dir().join(format!("{new_name}.log")),
                 "log",
+            ),
+            (
+                self.0.join("metadata").join(format!("{old_name}.json")),
+                self.0.join("metadata").join(format!("{new_name}.json")),
+                "métadonnées",
+            ),
+            (
+                self.0.join("metadata").join(format!("{old_name}.jpg")),
+                self.0.join("metadata").join(format!("{new_name}.jpg")),
+                "jaquette",
             ),
         ];
         for (src, dst, label) in moves {
@@ -83,8 +110,8 @@ impl AppRoot {
     }
 }
 
-/// Slug lisible pour un nom de jeu (sans accents, sans espaces)
-fn slug(s: &str) -> String {
+/// Slug lisible pour un nom de jeu (sans accents/symboles spéciaux, sans espaces)
+pub fn slug(s: &str) -> String {
     let mut out = String::new();
     for ch in s.chars() {
         if ch.is_alphanumeric() || ch == '_' || ch == '-' {
@@ -96,6 +123,73 @@ fn slug(s: &str) -> String {
     // normalisation tirets multiples
     while out.contains("--") { out = out.replace("--", "-"); }
     out.trim_matches('-').to_string()
+}
+
+/// Vrai si le nom du binaire est générique et risquerait d'entrer en collision
+/// entre plusieurs jeux différents (Unreal/Unity/launchers génériques).
+fn is_generic_exe_stem(stem: &str) -> bool {
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "game"
+            | "launcher"
+            | "start"
+            | "play"
+            | "client"
+            | "main"
+            | "app"
+            | "shipping"
+            | "win64-shipping"
+            | "boot"
+            | "run"
+    )
+}
+
+/// Clé de dossier (préfixe, trainers, log) dérivée du chemin de l'exécutable :
+/// garde le nom court `<stem>` pour les binaires spécifiques (`Control.exe` →
+/// `Control`), mais préfixe avec le dossier du jeu lorsque le binaire porte un
+/// nom générique (`.../CyberGame/Binaries/Win64/Game.exe` → `CyberGame-Game`).
+pub fn game_key(exe: &Path) -> String {
+    let stem = slug(&exe.file_stem().unwrap_or_default().to_string_lossy());
+    if stem.is_empty() || !is_generic_exe_stem(&stem) {
+        return stem;
+    }
+    const GENERIC_DIRS: [&str; 10] = [
+        "bin", "binaries", "win64", "win32", "x64", "x86", "x86_64", "release", "game", "common",
+    ];
+    for anc in exe.ancestors().skip(1) {
+        let Some(name) = anc.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            break;
+        };
+        let s = slug(&name);
+        if s.is_empty() {
+            continue;
+        }
+        if GENERIC_DIRS.iter().any(|g| s.eq_ignore_ascii_case(g)) {
+            continue;
+        }
+        return format!("{}-{}", s, stem);
+    }
+    stem
+}
+
+/// Écriture atomique d'un fichier texte via un fichier temporaire voisin + rename
+/// (évite toute troncature/corruption JSON en cas de crash ou coupure).
+fn atomic_write(path: &Path, content: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("création de {}", parent.display()))?;
+    }
+    let fname = path
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "data".to_string());
+    let tmp = path.with_file_name(format!(".{}.tmp.{}", fname, std::process::id()));
+    std::fs::write(&tmp, content)
+        .with_context(|| format!("écriture temporaire de {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("remplacement atomique de {}", path.display())
+    })
 }
 
 // ----------------------------------------------------------------------------
@@ -137,13 +231,8 @@ fn load_settings() -> Settings {
 
 fn save_settings(s: &Settings) -> Result<()> {
     let p = settings_path().context("fichier de préférences introuvable (HOME non défini ?)")?;
-    if let Some(parent) = p.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("création de {}", parent.display()))?;
-    }
     let raw = serde_json::to_string_pretty(s).context("sérialisation des préférences")?;
-    std::fs::write(&p, raw).with_context(|| format!("écriture de {}", p.display()))?;
-    Ok(())
+    atomic_write(&p, &raw)
 }
 
 /// Oublie le dossier choisi : au prochain lancement, détection auto
@@ -215,7 +304,14 @@ impl AppRoot {
     /// les fichiers annexes (LISEZMO.txt…) sont conservés. Retourne les noms
     /// des entrées supprimées.
     pub fn purge_data(&self) -> Result<Vec<String>> {
-        const DATA_ENTRIES: [&str; 5] = ["games.json", "prefixes", "trainers", "wemod", "logs"];
+        const DATA_ENTRIES: [&str; 6] = [
+            "games.json",
+            "prefixes",
+            "trainers",
+            "wemod",
+            "logs",
+            "metadata",
+        ];
         let exe = std::env::current_exe()
             .ok()
             .and_then(|e| e.canonicalize().ok());
@@ -443,9 +539,7 @@ impl GameList {
 
     pub fn save(&self, root: &AppRoot) -> Result<()> {
         let raw = serde_json::to_string_pretty(self).context("sérialisation games.json")?;
-        std::fs::write(root.games_file(), raw)
-            .context("écriture de games.json")?;
-        Ok(())
+        atomic_write(&root.games_file(), &raw).context("écriture de games.json")
     }
 
     /// ajoute un jeu s'il n'existe pas déjà (compare chemin exe)
@@ -551,5 +645,18 @@ mod tests {
         assert!(done.is_empty(), "{:?}", done);
         assert!(root.prefixes().join("Control").is_dir());
         std::fs::remove_dir_all(&root.0).ok();
+    }
+
+    /// Deux jeux distincts ayant un exécutable générique (Game.exe) obtiennent
+    /// des clés de préfixe distinctes basées sur le dossier du jeu.
+    #[test]
+    fn generic_exe_names_do_not_collide() {
+        let k1 = game_key(Path::new("/games/AlphaQuest/Binaries/Win64/Game.exe"));
+        let k2 = game_key(Path::new("/games/BetaRunner/bin/Game.exe"));
+        assert_eq!(k1, "AlphaQuest-Game");
+        assert_eq!(k2, "BetaRunner-Game");
+        assert_ne!(k1, k2);
+        // Un nom d'exe spécifique reste court et inchangé
+        assert_eq!(game_key(Path::new("/games/Control/Control_DX12.exe")), "Control_DX12");
     }
 }

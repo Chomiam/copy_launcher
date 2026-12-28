@@ -130,7 +130,7 @@ type Running = Rc<RefCell<HashMap<String, (u32, Option<u32>)>>>;
 // ------------------------------------------------------------------ entrée --
 pub fn run(root: crate::config::AppRoot) -> anyhow::Result<()> {
     let app = Application::builder()
-        .application_id("com.copy.launcher")
+        .application_id("fr.julien68.CopyLauncher")
         .build();
     // Fenêtre principale mémorisée : un second « activate » (relance du
     // programme alors que l'instance tourne) remet la fenêtre existante au
@@ -180,10 +180,12 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     data_btn.set_child(Some(&datalbl));
     data_btn.set_tooltip_text(Some(&format!("Dossier de données : {}", root.0.display())));
     let update_btn = Button::default();
-    let update_lbl = Label::new(Some(""));
+    let update_lbl = Label::new(Some("🔄 Mise à jour"));
     update_btn.set_child(Some(&update_lbl));
-    update_btn.set_visible(false);
-    let update_url: Rc<RefCell<String>> = Rc::new(RefCell::new(String::new()));
+    update_btn.set_tooltip_text(Some(
+        "Vérifier si une mise à jour de Copy Launcher est disponible",
+    ));
+    let pending_update: Rc<RefCell<Option<crate::update::Update>>> = Rc::new(RefCell::new(None));
     let wemod_menu = MenuButton::builder().label("WeMod").build();
     wemod_menu.set_tooltip_text(Some("Installer ou désinstaller WeMod"));
     let wemod_pop = Popover::new();
@@ -274,17 +276,11 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     });
 
     // ---------- bouton "Dépendances" ---------------------------------------------
-    let status_deps = status.clone();
     deps_btn.connect_clicked({
+        let w_deps = win.clone();
+        let status_deps = status.clone();
         move |_| {
-            let report = crate::deps::check_all();
-            if report.missing_runtime.is_empty() && report.missing_build.is_empty() {
-                status_deps.set_label("Dépendances : tout est déjà installé ✓");
-                return;
-            }
-            status_deps.set_label(&format!("Dépendances manquantes — installation…\n{}", report.render()));
-            let distro = report.distro.clone(); // pas Option? on reconstruit
-            let _ = distro;
+            open_deps_window(&w_deps, &status_deps);
         }
     });
 
@@ -298,21 +294,17 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
         }
     });
 
-    // ---------- nouvelle version sur GitHub : bouton + popup ----------------
+    // ---------- nouvelle version sur GitHub : bouton + popup interactive ----
     update_btn.connect_clicked({
         let w = win.clone();
-        let url_c = update_url.clone();
+        let st = status.clone();
+        let pu = pending_update.clone();
         move |_| {
-            let url = url_c.borrow().clone();
-            if url.is_empty() {
-                return;
+            if let Some(u) = pu.borrow().as_ref() {
+                crate::ui_update::show_update_popup(&w, u);
+            } else {
+                crate::ui_update::check_and_prompt_manual(&w, &st);
             }
-            let launcher = gtk4::UriLauncher::new(&url);
-            launcher.launch(
-                Some(&w),
-                Option::<&gtk4::gio::Cancellable>::None,
-                |_| {},
-            );
         }
     });
 
@@ -325,25 +317,25 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
         let rx = Rc::new(RefCell::new(rx));
         let ub = update_btn.clone();
         let ul = update_lbl.clone();
-        let uu = update_url.clone();
+        let pu = pending_update.clone();
         let st = status.clone();
         let w = win.clone();
         gtk4::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
             use std::sync::mpsc::TryRecvError;
             match rx.borrow_mut().try_recv() {
                 Ok(Some(u)) => {
-                    ul.set_label(&format!("⬆ Nouvelle version {}", u.latest));
+                    ul.set_label(&format!("⬆ Mise à jour {}", u.latest));
+                    ub.add_css_class("suggested-action");
                     ub.set_tooltip_text(Some(&format!(
-                        "Version {} disponible (actuelle : {}) — cliquer pour ouvrir la page GitHub",
+                        "Version {} disponible (actuelle : {}) — cliquer pour installer",
                         u.latest, u.current
                     )));
-                    ub.set_visible(true);
-                    *uu.borrow_mut() = u.url.clone();
                     st.set_label(&format!(
                         "Nouvelle version {} disponible (actuelle : {}).",
                         u.latest, u.current
                     ));
-                    show_update_popup(&w, &u);
+                    *pu.borrow_mut() = Some(u.clone());
+                    crate::ui_update::show_update_popup(&w, &u);
                     gtk4::glib::ControlFlow::Break
                 }
                 Ok(None) | Err(TryRecvError::Disconnected) => gtk4::glib::ControlFlow::Break,
@@ -455,146 +447,6 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     win.set_child(Some(&content));
     win.present();
     win
-}
-
-// ============================================================================
-// Popup « nouvelle version disponible » (vérification GitHub au démarrage)
-// ============================================================================
-fn show_update_popup(parent: &ApplicationWindow, u: &crate::update::Update) {
-    let win = Window::new();
-    win.set_title(Some("Nouvelle version disponible"));
-    win.set_transient_for(Some(parent));
-    win.set_modal(true);
-    win.set_default_size(660, -1);
-    win.set_resizable(false);
-
-    let content = GtkBox::new(Orientation::Vertical, 12);
-    content.set_margin_start(20);
-    content.set_margin_end(20);
-    content.set_margin_top(18);
-    content.set_margin_bottom(18);
-
-    let title = Label::new(Some(&format!(
-        "Copy Launcher {} est disponible (version actuelle : {})",
-        u.latest, u.current
-    )));
-    title.set_wrap(true);
-    title.set_xalign(0.0);
-
-    let detail = Label::new(Some(
-        "Une nouvelle version a été publiée sur GitHub (papycopy/copy_launcher).\nTéléchargez-la depuis la page de la release :",
-    ));
-    detail.set_wrap(true);
-    detail.set_xalign(0.0);
-
-    let link = gtk4::LinkButton::new(&u.url);
-    link.set_halign(gtk4::Align::Start);
-    link.set_tooltip_text(Some("Ouvrir la page de la release dans le navigateur"));
-
-    let buttons = GtkBox::new(Orientation::Horizontal, 8);
-    buttons.set_halign(gtk4::Align::End);
-    let open_btn = Button::with_label("Ouvrir la page GitHub");
-    let close_btn = Button::with_label("Fermer");
-
-    open_btn.connect_clicked({
-        let w = win.clone();
-        let url = u.url.clone();
-        move |_| {
-            let launcher = gtk4::UriLauncher::new(&url);
-            let w2 = w.clone();
-            launcher.launch(
-                Some(&w),
-                Option::<&gtk4::gio::Cancellable>::None,
-                move |_| {
-                    // Fermer APRÈS la requête (portail/navigateur) : fermer la
-                    // fenêtre parente juste après launch() annulait l'ouverture.
-                    w2.close();
-                },
-            );
-        }
-    });
-    close_btn.connect_clicked({
-        let w = win.clone();
-        move |_| {
-            w.close();
-        }
-    });
-
-    // Commandes de mise à jour copiables (eopkg / deb / rpm) : téléchargement
-    // du paquet depuis la release GitHub puis installation — mêmes commandes
-    // que le README.
-    let cmds_title = Label::new(Some(
-        "Ou télécharge et installe la nouvelle version (commandes téléchargement + installation) :",
-    ));
-    cmds_title.set_wrap(true);
-    cmds_title.set_xalign(0.0);
-    let cmds_box = GtkBox::new(Orientation::Vertical, 8);
-    cmds_box.append(&cmds_title);
-
-    let v = &u.latest;
-    let dl = format!(
-        "https://github.com/{}/releases/download/v{}",
-        crate::update::REPO,
-        v
-    );
-    let commands: [(&str, String); 3] = [
-        (
-            "Solus (eopkg)",
-            format!("sudo eopkg -y install {dl}/copy_launcher-{v}-1-1-x86_64.eopkg"),
-        ),
-        (
-            "Debian / Ubuntu (deb)",
-            format!(
-                "curl -fsSL -O {dl}/copy_launcher_{v}-1_amd64.deb\nsudo apt install ./copy_launcher_{v}-1_amd64.deb"
-            ),
-        ),
-        (
-            "Fedora / RHEL (rpm)",
-            format!("sudo dnf -y install {dl}/copy_launcher-{v}-1.x86_64.rpm"),
-        ),
-    ];
-    for (label, cmd) in commands {
-        let row = GtkBox::new(Orientation::Vertical, 2);
-        let name = Label::new(Some(label));
-        name.set_xalign(0.0);
-        name.add_css_class("dim-label");
-        let line = GtkBox::new(Orientation::Horizontal, 8);
-        let cmd_lbl = Label::new(Some(&cmd));
-        cmd_lbl.set_selectable(true);
-        cmd_lbl.set_xalign(0.0);
-        cmd_lbl.set_hexpand(true);
-        cmd_lbl.set_wrap(true);
-        cmd_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::None);
-        cmd_lbl.add_css_class("monospace");
-        cmd_lbl.set_tooltip_text(Some("Cliquer pour sélectionner, ou bouton Copier"));
-        let copy_btn = Button::with_label("📋 Copier");
-        copy_btn.set_valign(gtk4::Align::Center);
-        copy_btn.set_tooltip_text(Some("Copier la commande dans le presse-papier"));
-        let cmd_c = cmd.clone();
-        let cb = copy_btn.clone();
-        copy_btn.connect_clicked(move |_| {
-            if copy_to_clipboard(&cmd_c) {
-                cb.set_label("✓ Copié");
-            } else {
-                cb.set_label("Échec");
-            }
-        });
-        line.append(&cmd_lbl);
-        line.append(&copy_btn);
-        row.append(&name);
-        row.append(&line);
-        cmds_box.append(&row);
-    }
-
-    buttons.append(&open_btn);
-    buttons.append(&close_btn);
-    content.append(&title);
-    content.append(&detail);
-    content.append(&link);
-    content.append(&cmds_box);
-    content.append(&buttons);
-    win.set_child(Some(&content));
-    win.present();
 }
 
 // ============================================================================
@@ -1071,25 +923,136 @@ Supprimer définitivement et relancer Copy Launcher ?",
     dlg.present();
 }
 
-/// Relance le lanceur après la purge : un shell attend la fin de CE processus
-/// (pour libérer le verrou d'instance unique) puis exécute le même binaire.
+/// Relance le lanceur après la purge (délègue à `update::spawn_relaunch`, qui
+/// gère proprement `/proc/self/exe` même si le binaire a été remplacé).
 fn spawn_relaunch() -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("binaire introuvable : {e}"))?;
-    let pid = std::process::id();
-    let quoted = format!("'{}'", exe.to_string_lossy().replace('\'', "'\\''"));
-    let script = format!("while kill -0 {pid} 2>/dev/null; do sleep 0.2; done; exec {quoted}");
-    std::process::Command::new("sh")
-        .arg("-c")
-        .arg(script)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map(|_| ())
-        .map_err(|e| format!("relance impossible : {e}"))
+    crate::update::spawn_relaunch()
 }
 
-/// Ajoute un jeu : persistance + téléchargement du trainer FLiNG.
+/// Fenêtre « Dépendances » : affiche l'état des dépendances runtime/build et
+/// propose l'installation asynchrone (pkexec/sudo) des paquets système manquants.
+fn open_deps_window(parent: &ApplicationWindow, status: &Label) {
+    let report = crate::deps::check_all();
+    let missing = report
+        .distro
+        .as_ref()
+        .map(crate::deps::missing_packages)
+        .unwrap_or_default();
+
+    if report.missing_runtime.is_empty() && report.missing_build.is_empty() && missing.is_empty() {
+        status.set_label("Dépendances : tout est déjà installé ✓");
+    }
+
+    let win = Window::new();
+    win.set_title(Some("Dépendances système"));
+    win.set_transient_for(Some(parent));
+    win.set_modal(true);
+    win.set_default_size(580, -1);
+
+    let content = GtkBox::new(Orientation::Vertical, 12);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
+    content.set_margin_top(16);
+    content.set_margin_bottom(16);
+
+    let summary = Label::new(Some(&report.render()));
+    summary.set_xalign(0.0);
+    summary.set_wrap(true);
+    summary.set_selectable(true);
+    summary.add_css_class("monospace");
+    content.append(&summary);
+
+    let pkgs_txt = if missing.is_empty() {
+        "Tous les paquets requis sont déjà installés ✓".to_string()
+    } else {
+        format!("Paquets à installer : {}", missing.join(" "))
+    };
+    let pkgs_lbl = Label::new(Some(&pkgs_txt));
+    pkgs_lbl.set_xalign(0.0);
+    pkgs_lbl.set_wrap(true);
+    pkgs_lbl.set_selectable(true);
+    content.append(&pkgs_lbl);
+
+    let result = Label::default();
+    result.set_xalign(0.0);
+    result.set_wrap(true);
+    content.append(&result);
+
+    let hbar = GtkBox::new(Orientation::Horizontal, 8);
+    hbar.set_halign(gtk4::Align::End);
+    let close_btn = Button::with_label("Fermer");
+    close_btn.connect_clicked({
+        let w = win.clone();
+        move |_| w.close()
+    });
+
+    if !missing.is_empty() {
+        if let Some(distro) = report.distro.clone() {
+            let install_btn = Button::with_label("⬇ Installer les dépendances");
+            install_btn.add_css_class("suggested-action");
+            let ib = install_btn.clone();
+            let res2 = result.clone();
+            let st2 = status.clone();
+            let w2 = win.clone();
+            install_btn.connect_clicked(move |_| {
+                ib.set_sensitive(false);
+                res2.set_label("Installation en cours (authentification administrateur)…");
+                let busy = BusyWin::show(
+                    "Installation des dépendances",
+                    &format!("Installation de : {}…", missing.join(" ")),
+                );
+                let (tx, rx) = std::sync::mpsc::channel::<Result<(), String>>();
+                let d_thread = distro.clone();
+                let m_thread = missing.clone();
+                std::thread::spawn(move || {
+                    let r = crate::deps::install_packages(&d_thread, &m_thread)
+                        .map_err(|e| format!("{e:#}"));
+                    let _ = tx.send(r);
+                });
+                let rx = Rc::new(RefCell::new(rx));
+                let ib2 = ib.clone();
+                let res3 = res2.clone();
+                let st3 = st2.clone();
+                let w3 = w2.clone();
+                gtk4::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+                    use std::sync::mpsc::TryRecvError;
+                    match rx.borrow_mut().try_recv() {
+                        Ok(Ok(())) => {
+                            busy.close();
+                            let msg = "Dépendances installées avec succès ✓";
+                            res3.set_label(msg);
+                            st3.set_label(msg);
+                            w3.close();
+                            gtk4::glib::ControlFlow::Break
+                        }
+                        Ok(Err(e)) => {
+                            busy.close();
+                            let msg = format!("Installation des dépendances : échec — {e}");
+                            res3.set_label(&msg);
+                            st3.set_label(&msg);
+                            ib2.set_sensitive(true);
+                            gtk4::glib::ControlFlow::Break
+                        }
+                        Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+                        Err(_) => {
+                            busy.close();
+                            ib2.set_sensitive(true);
+                            gtk4::glib::ControlFlow::Break
+                        }
+                    }
+                });
+            });
+            hbar.append(&install_btn);
+        }
+    }
+    hbar.append(&close_btn);
+    content.append(&hbar);
+
+    win.set_child(Some(&content));
+    win.present();
+}
+
+/// Ajoute un jeu : persistance immédiate + téléchargement asynchrone du trainer FLiNG.
 fn add_game_flow(
     root: &crate::config::AppRoot,
     games: &Rc<RefCell<crate::config::GameList>>,
@@ -1112,18 +1075,94 @@ fn add_game_flow(
         return;
     }
     let name = exe.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+    let key = root.resolve_game_key(&exe);
     status.set_label(&format!(
-        "Jeu ajouté — téléchargement du trainer FLiNG pour « {} »…",
+        "Jeu ajouté — téléchargement du trainer FLiNG pour « {} » en arrière-plan…",
         name
     ));
-    match crate::trainer::fetch_trainer(root, &name) {
-        Ok(p) => status.set_label(&format!("Trainer installé : {}", p.display())),
-        Err(e) => status.set_label(&format!(
-            "Jeu ajouté. Trainer FLiNG non récupéré ({}) — bouton « Trainer » pour réessayer.",
-            e
-        )),
-    }
     refresh(list, games, root, status, rows, running);
+
+    if let Some(added) = games.borrow().games.iter().find(|g| g.exe == exe).cloned() {
+        let (l_c, g_c, r_c, st_c, rw_c, rn_c) = (
+            list.clone(),
+            games.clone(),
+            root.clone(),
+            status.clone(),
+            rows.clone(),
+            running.clone(),
+        );
+        crate::ui_metadata::ensure_game_metadata_async(root.clone(), added, move |res| {
+            if res.is_ok() {
+                refresh(&l_c, &g_c, &r_c, &st_c, &rw_c, &rn_c);
+            }
+        });
+    }
+
+    spawn_trainer_download(
+        root.clone(),
+        key,
+        name,
+        list.clone(),
+        games.clone(),
+        status.clone(),
+        rows.clone(),
+        running.clone(),
+        None,
+    );
+}
+
+/// Télécharge un trainer FLiNG dans un thread dédié sans bloquer la boucle GTK,
+/// puis rafraîchit la liste des jeux à la fin.
+#[allow(clippy::too_many_arguments)]
+fn spawn_trainer_download(
+    root: crate::config::AppRoot,
+    dir_key: String,
+    title: String,
+    list: ListBox,
+    games: Rc<RefCell<crate::config::GameList>>,
+    status: Label,
+    rows: Rows,
+    running: Running,
+    btn_to_reenable: Option<Button>,
+) {
+    let (tx, rx) = std::sync::mpsc::channel::<Result<PathBuf, String>>();
+    let r_thread = root.clone();
+    std::thread::spawn(move || {
+        let res = crate::trainer::fetch_trainer_named(&r_thread, &dir_key, &title)
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(res);
+    });
+    let rx = Rc::new(RefCell::new(rx));
+    gtk4::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
+        use std::sync::mpsc::TryRecvError;
+        match rx.borrow_mut().try_recv() {
+            Ok(Ok(p)) => {
+                if let Some(b) = &btn_to_reenable {
+                    b.set_sensitive(true);
+                }
+                status.set_label(&format!("Trainer installé : {}", p.display()));
+                refresh(&list, &games, &root, &status, &rows, &running);
+                gtk4::glib::ControlFlow::Break
+            }
+            Ok(Err(e)) => {
+                if let Some(b) = &btn_to_reenable {
+                    b.set_sensitive(true);
+                }
+                status.set_label(&format!(
+                    "Trainer FLiNG non récupéré ({}) — bouton « 🔎 Trainer » pour chercher le bon.",
+                    e
+                ));
+                gtk4::glib::ControlFlow::Break
+            }
+            Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+            Err(_) => {
+                if let Some(b) = &btn_to_reenable {
+                    b.set_sensitive(true);
+                }
+                gtk4::glib::ControlFlow::Break
+            }
+        }
+    });
 }
 
 /// Reconstruit toutes les lignes du ListBox.
@@ -1198,16 +1237,57 @@ fn game_row(
         }
     });
 
+    let cover = crate::ui_metadata::cover_widget(root, &game.exe);
+
     let vbox = GtkBox::new(Orientation::Vertical, 2);
     let name = Label::new(Some(&game.name));
+    name.set_xalign(0.0);
     name.set_hexpand(true);
     name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    name.set_tooltip_text(Some(&game.name));
+    let cached_meta = crate::metadata::load_cached(root, &game.exe);
+    if let Some(ref meta) = cached_meta {
+        if !meta.short_description.is_empty() {
+            name.set_tooltip_text(Some(&format!("{}\n\n{}", game.name, meta.short_description)));
+        } else {
+            name.set_tooltip_text(Some(&game.name));
+        }
+    } else {
+        name.set_tooltip_text(Some(&game.name));
+    }
+    vbox.append(&name);
+
+    if let Some(ref meta) = cached_meta {
+        if let Some(sub) = crate::ui_metadata::subtitle_summary(meta) {
+            let sub_lbl = Label::new(Some(&sub));
+            sub_lbl.set_xalign(0.0);
+            sub_lbl.set_hexpand(true);
+            sub_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            sub_lbl.add_css_class("dim-label");
+            sub_lbl.set_tooltip_text(Some(&sub));
+            vbox.append(&sub_lbl);
+        }
+    } else {
+        let (l_c, g_c, r_c, st_c, rw_c, rn_c) = (
+            list.clone(),
+            games.clone(),
+            root.clone(),
+            status.clone(),
+            rows.clone(),
+            running.clone(),
+        );
+        crate::ui_metadata::ensure_game_metadata_async(root.clone(), game.clone(), move |res| {
+            if res.is_ok() {
+                refresh(&l_c, &g_c, &r_c, &st_c, &rw_c, &rn_c);
+            }
+        });
+    }
+
     let path = Label::new(Some(&game.exe.display().to_string()));
+    path.set_xalign(0.0);
     path.set_hexpand(true);
     path.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    path.add_css_class("dim-label");
     path.set_tooltip_text(Some(&game.exe.display().to_string()));
-    vbox.append(&name);
     vbox.append(&path);
 
     // ---------- menu Proton du jeu (Auto = détection automatique) ----------
@@ -1286,6 +1366,33 @@ fn game_row(
     options_box.set_margin_end(6);
     options_box.set_margin_top(6);
     options_box.set_margin_bottom(6);
+
+    let info_btn = Button::with_label("ℹ Infos");
+    info_btn.set_tooltip_text(Some(
+        "Fiche détaillée du jeu : jaquette, synopsis en français, studio, genres, Metacritic",
+    ));
+    info_btn.connect_clicked({
+        let r = root.clone();
+        let g = game.clone();
+        let g2 = games.clone();
+        let l2 = list.clone();
+        let st = status.clone();
+        let rw = rows.clone();
+        let rn = running.clone();
+        move |_| {
+            let (l_c, g_c, r_c, st_c, rw_c, rn_c) = (
+                l2.clone(),
+                g2.clone(),
+                r.clone(),
+                st.clone(),
+                rw.clone(),
+                rn.clone(),
+            );
+            crate::ui_metadata::open_info_window(&r, &g, move || {
+                refresh(&l_c, &g_c, &r_c, &st_c, &rw_c, &rn_c);
+            });
+        }
+    });
 
     let trainer_btn = Button::default();
     let tb = Label::new(Some("⬇ Trainer"));
@@ -1401,26 +1508,36 @@ fn game_row(
         }
     });
 
-    // ---------- Trainer : (re-)télécharge puis rafraîchit le menu ----------
+    // ---------- Trainer : (re-)télécharge en tâche de fond puis rafraîchit ----------
     trainer_btn.connect_clicked({
         let r = root.clone();
         let n = game.name.clone();
-        // dossier trainer indexé sur l'exe du jeu (cohérent avec list_trainers),
+        // dossier trainer indexé sur la clé du jeu (cohérent avec list_trainers),
         // recherche FLiNG sur le nom d'affichage du jeu
-        let key = game.exe.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let key = root.resolve_game_key(&game.exe);
         let st = status.clone();
         let l2 = list.clone();
         let g2 = games.clone();
         let rw = rows.clone();
         let rn = running.clone();
+        let tb_c = trainer_btn.clone();
         move |_| {
-            match crate::trainer::fetch_trainer_named(&r, &key, &n) {
-                Ok(p) => {
-                    st.set_label(&format!("Trainer installé : {}", p.display()));
-                    refresh(&l2, &g2, &r, &st, &rw, &rn);
-                }
-                Err(e) => st.set_label(&format!("Téléchargement trainer : {}", e)),
-            }
+            tb_c.set_sensitive(false);
+            st.set_label(&format!(
+                "Téléchargement du trainer FLiNG pour « {} » en cours…",
+                n
+            ));
+            spawn_trainer_download(
+                r.clone(),
+                key.clone(),
+                n.clone(),
+                l2.clone(),
+                g2.clone(),
+                st.clone(),
+                rw.clone(),
+                rn.clone(),
+                Some(tb_c.clone()),
+            );
         }
     });
 
@@ -1490,6 +1607,7 @@ fn game_row(
 
     // Construction du menu Options (l'option WeMod n'est ajoutée que si WeMod
     // est installé : sinon elle n'apparaît pas dans les options du jeu).
+    options_box.append(&info_btn);
     if wemod_installed {
         options_box.append(&wemod_btn);
         close_popover_on_click(&wemod_btn, &options_pop);
@@ -1503,11 +1621,20 @@ fn game_row(
     options_pop.set_child(Some(&options_box));
     options_btn.set_popover(Some(&options_pop));
 
-    for b in [&trainer_btn, &find_btn, &sync_btn, &log_btn, &launch_opts_btn, &remove_btn] {
+    for b in [
+        &info_btn,
+        &trainer_btn,
+        &find_btn,
+        &sync_btn,
+        &log_btn,
+        &launch_opts_btn,
+        &remove_btn,
+    ] {
         b.set_halign(gtk4::Align::Fill);
         close_popover_on_click(b, &options_pop);
     }
 
+    row.append(&cover);
     row.append(&edit_btn);
     row.append(&vbox);
     if let Some(tb) = &trainer_box {
@@ -1759,18 +1886,55 @@ fn open_sync_window(
     let paths_w = paths.clone();
     let disp_w = display.clone();
     let st_w = status.clone();
+    let wb_c = wiki_btn.clone();
     wiki_btn.connect_clicked(move |_| {
-        let found = crate::sync::fetch_wiki_save_paths(&name_w);
-        if found.is_empty() {
-            st_w.set_label("PCGamingWiki : aucun chemin de sauvegarde trouvé pour ce jeu.");
-        } else {
-            {
-                let mut ps = paths_w.borrow_mut();
-                for p in &found { if !ps.contains(p) { ps.push(p.clone()); } }
+        wb_c.set_sensitive(false);
+        wb_c.set_label("⏳ PCGamingWiki…");
+        st_w.set_label("Recherche des dossiers de sauvegarde sur PCGamingWiki…");
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<String>>();
+        let n_thread = name_w.clone();
+        std::thread::spawn(move || {
+            let found = crate::sync::fetch_wiki_save_paths(&n_thread);
+            let _ = tx.send(found);
+        });
+        let rx = Rc::new(RefCell::new(rx));
+        let paths2 = paths_w.clone();
+        let disp2 = disp_w.clone();
+        let st2 = st_w.clone();
+        let wb2 = wb_c.clone();
+        gtk4::glib::timeout_add_local(std::time::Duration::from_millis(200), move || {
+            use std::sync::mpsc::TryRecvError;
+            match rx.borrow_mut().try_recv() {
+                Ok(found) => {
+                    wb2.set_label("🌐 PCGamingWiki");
+                    wb2.set_sensitive(true);
+                    if found.is_empty() {
+                        st2.set_label("PCGamingWiki : aucun chemin de sauvegarde trouvé pour ce jeu.");
+                    } else {
+                        {
+                            let mut ps = paths2.borrow_mut();
+                            for p in &found {
+                                if !ps.contains(p) {
+                                    ps.push(p.clone());
+                                }
+                            }
+                        }
+                        refresh_sync_display(&disp2, &paths2);
+                        st2.set_label(&format!(
+                            "PCGamingWiki : {} chemin(s) ajouté(s).",
+                            found.len()
+                        ));
+                    }
+                    gtk4::glib::ControlFlow::Break
+                }
+                Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+                Err(_) => {
+                    wb2.set_label("🌐 PCGamingWiki");
+                    wb2.set_sensitive(true);
+                    gtk4::glib::ControlFlow::Break
+                }
             }
-            refresh_sync_display(&disp_w, &paths_w);
-            st_w.set_label(&format!("PCGamingWiki : {} chemin(s) ajouté(s).", found.len()));
-        }
+        });
     });
 
     let clear_btn = Button::with_label("🗑 Tout effacer");
@@ -2019,11 +2183,20 @@ fn prelaunch(
             &label_of(saved_proton.as_ref()),
             &label_of(g.proton.as_ref()),
             move || {
+                let backup_note = backup_prefix_saves(&r, &g3, &prefix_dir);
                 let _ = std::fs::remove_dir_all(&prefix_dir);
-                st.set_label(&format!(
-                    "Préfixe « {} » nettoyé (changement de Proton) — il sera recréé au lancement.",
-                    g3.name
-                ));
+                if let Some(bdir) = backup_note {
+                    st.set_label(&format!(
+                        "Préfixe « {} » nettoyé (sauvegardes copiées dans {}) — recréation au lancement.",
+                        g3.name,
+                        bdir.display()
+                    ));
+                } else {
+                    st.set_label(&format!(
+                        "Préfixe « {} » nettoyé (changement de Proton) — il sera recréé au lancement.",
+                        g3.name
+                    ));
+                }
                 steam_gate_then_launch(&r, &g3, &st, &g2, &rn, &tc, &trs, we_mod);
             },
             move || {
@@ -2277,6 +2450,35 @@ Lance le client Steam puis relance le jeu, ou lance quand même.",
     content.append(&hbar);
     dlg.set_child(Some(&content));
     dlg.present();
+}
+
+/// Sauvegarde préventive des dossiers de sauvegarde détectés ou configurés
+/// dans `<root>/backups/<game_key>/` avant la suppression d'un préfixe lors
+/// d'un changement de version Proton.
+fn backup_prefix_saves(
+    root: &crate::config::AppRoot,
+    game: &crate::config::Game,
+    prefix_dir: &std::path::Path,
+) -> Option<PathBuf> {
+    let pfx = crate::sync::effective_pfx(prefix_dir);
+    let folders = if !game.save_paths.is_empty() {
+        game.save_paths.clone()
+    } else {
+        crate::sync::detect_save_folders(&pfx)
+    };
+    if folders.is_empty() {
+        return None;
+    }
+    let backup_pfx = root
+        .0
+        .join("backups")
+        .join(root.resolve_game_key(&game.exe));
+    crate::sync::sync_push(&backup_pfx, &pfx, &folders);
+    if backup_pfx.exists() {
+        Some(backup_pfx)
+    } else {
+        None
+    }
 }
 
 /// Confirmation « nettoyage du préfixe » déclenchée par un changement de
@@ -2569,6 +2771,7 @@ fn open_search_window(
     running: &Running,
 ) {
     let found = crate::library::scan_all();
+    let native_linux = crate::library::scan_steam_linux_native();
     let win = Window::new();
     win.set_title(Some(&format!("Rechercher un jeu — {} trouvés", found.len())));
     win.set_default_size(820, 520);
@@ -2614,6 +2817,7 @@ fn open_search_window(
     content.append(&hbar);
 
     let all = Rc::new(found);
+    let native = Rc::new(native_linux);
     let ctx = GameSearchCtx {
         root: root.clone(),
         games: games.clone(),
@@ -2627,18 +2831,19 @@ fn open_search_window(
     // reconstruction à chaque frappe (filtre en direct)
     entry.connect_changed({
         let all2 = all.clone();
+        let nat2 = native.clone();
         let ctx2 = ctx.clone();
         let info2 = info.clone();
         let lbox2 = lbox.clone();
         let rt2 = rows_tracker.clone();
         move |e: &Entry| {
             let q = e.text().to_string();
-            rebuild_found_list(&all2, &q, &ctx2, &info2, &lbox2, &rt2);
+            rebuild_found_list(&all2, &nat2, &q, &ctx2, &info2, &lbox2, &rt2);
         }
     });
 
     // affichage initial : tous les jeux trouvés
-    rebuild_found_list(&all, "", &ctx, &info, &lbox, &rows_tracker);
+    rebuild_found_list(&all, &native, "", &ctx, &info, &lbox, &rows_tracker);
 
     win.set_child(Some(&content));
     win.present();
@@ -2649,6 +2854,7 @@ fn open_search_window(
 /// de lignes (retrait par `parent()`, wrapper ListBoxRow).
 fn rebuild_found_list(
     all: &[crate::library::FoundGame],
+    native_linux: &[crate::library::NativeLinuxSteamGame],
     q: &str,
     ctx: &GameSearchCtx,
     info: &Label,
@@ -2671,8 +2877,17 @@ fn rebuild_found_list(
             || g.source.to_lowercase().contains(&ql)
             || g.exe.to_string_lossy().to_lowercase().contains(&ql)
     }).collect();
+    let native_matches: Vec<&crate::library::NativeLinuxSteamGame> = native_linux
+        .iter()
+        .filter(|g| {
+            ql.is_empty()
+                || g.name.to_lowercase().contains(&ql)
+                || "steam".contains(&ql)
+                || g.dir.to_string_lossy().to_lowercase().contains(&ql)
+        })
+        .collect();
 
-    if matches.is_empty() {
+    if matches.is_empty() && native_matches.is_empty() {
         if ql.is_empty() {
             info.set_label("Aucun jeu trouvé (Steam, Heroic ou Faugus non installés, ou aucun jeu détecté).");
         } else {
@@ -2680,7 +2895,15 @@ fn rebuild_found_list(
         }
         return;
     }
-    info.set_label(&format!("{} jeu(x) — clique sur « + Ajouter » sur celui voulu :", matches.len()));
+    info.set_label(&format!(
+        "{} jeu(x) Windows (.exe) détecté(s){} — clique sur « + Ajouter » :",
+        matches.len(),
+        if native_matches.is_empty() {
+            String::new()
+        } else {
+            format!(" (+ {} en version Linux native)", native_matches.len())
+        }
+    ));
 
     for fg in matches {
         let row = GtkBox::new(Orientation::Horizontal, 10);
@@ -2721,8 +2944,7 @@ fn rebuild_found_list(
             let rw = ctx.rows.clone();
             let rn = ctx.running.clone();
             move |_| {
-                let exe_stem = fg.exe.file_stem()
-                    .unwrap_or_default().to_string_lossy().into_owned();
+                let exe_key = r.resolve_game_key(&fg.exe);
                 {
                     let mut gb = g2.borrow_mut();
                     if gb.games.iter().any(|g| g.exe == fg.exe) {
@@ -2736,19 +2958,84 @@ fn rebuild_found_list(
                     }
                 }
                 add_c.set_sensitive(false);
-                st.set_label(&format!("« {} » ajouté — téléchargement du trainer FLiNG…", fg.name));
+                st.set_label(&format!("« {} » ajouté — téléchargement du trainer FLiNG en arrière-plan…", fg.name));
                 refresh(&l2, &g2, &r, &st, &rw, &rn);
-                // dossier trainer indexé sur l'exe du jeu, recherche sur le nom
-                match crate::trainer::fetch_trainer_named(&r, &exe_stem, &fg.name) {
-                    Ok(p) => st.set_label(&format!("Trainer installé : {}", p.display())),
-                    Err(e) => st.set_label(&format!(
-                        "Jeu ajouté. Trainer non récupéré ({}). Bouton « 🔎 Trainer » pour chercher le bon.", e)),
+                {
+                    let added_game =
+                        crate::config::Game::with_name(fg.name.clone(), fg.exe.clone());
+                    let (l_c, g_c, r_c, st_c, rw_c, rn_c) = (
+                        l2.clone(),
+                        g2.clone(),
+                        r.clone(),
+                        st.clone(),
+                        rw.clone(),
+                        rn.clone(),
+                    );
+                    crate::ui_metadata::ensure_game_metadata_async(
+                        r.clone(),
+                        added_game,
+                        move |res| {
+                            if res.is_ok() {
+                                refresh(&l_c, &g_c, &r_c, &st_c, &rw_c, &rn_c);
+                            }
+                        },
+                    );
                 }
+                spawn_trainer_download(
+                    r.clone(),
+                    exe_key,
+                    fg.name.clone(),
+                    l2.clone(),
+                    g2.clone(),
+                    st.clone(),
+                    rw.clone(),
+                    rn.clone(),
+                    None,
+                );
             }
         });
         row.append(&src);
         row.append(&vb);
         row.append(&add_btn);
+        rows.borrow_mut().push(row.clone());
+        lbox.append(&row);
+    }
+
+    for ng in native_matches {
+        let row = GtkBox::new(Orientation::Horizontal, 10);
+        row.set_margin_top(6);
+        row.set_margin_bottom(6);
+        let src = Label::new(Some("Steam"));
+        src.add_css_class("dim-label");
+        src.set_width_chars(7);
+        src.set_xalign(0.0);
+        let vb = GtkBox::new(Orientation::Vertical, 2);
+        vb.set_hexpand(true);
+        let nm = Label::new(Some(&ng.name));
+        nm.set_hexpand(true);
+        nm.set_xalign(0.0);
+        nm.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        let hint = Label::new(Some(
+            "Version Linux native (sans .exe) — activer Proton dans Steam (Propriétés → Compatibilité) pour télécharger le .exe Windows",
+        ));
+        hint.add_css_class("dim-label");
+        hint.set_hexpand(true);
+        hint.set_xalign(0.0);
+        hint.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        hint.set_tooltip_text(Some(&format!(
+            "{}\nCopy Launcher et les trainers FLiNG/WeMod nécessitent la version Windows (.exe) du jeu.\nDans Steam : clic droit sur « {} » → Propriétés → Compatibilité → cocher « Forcer l'utilisation d'un outil de compatibilité Steam Play ».",
+            ng.dir.display(),
+            ng.name
+        )));
+        vb.append(&nm);
+        vb.append(&hint);
+
+        let badge = Button::with_label("Linux natif");
+        badge.set_sensitive(false);
+        badge.set_valign(gtk4::Align::Center);
+        row.append(&src);
+        row.append(&vb);
+        row.append(&badge);
         rows.borrow_mut().push(row.clone());
         lbox.append(&row);
     }
@@ -2769,8 +3056,7 @@ fn open_trainer_search_window(
     rows: &Rows,
     running: &Running,
 ) {
-    let exe_stem = game.exe.file_stem()
-        .unwrap_or_default().to_string_lossy().into_owned();
+    let exe_stem = root.resolve_game_key(&game.exe);
     let win = Window::new();
     win.set_title(Some(&format!("Trainers FLiNG — {}", game.name)));
     win.set_default_size(760, 520);
@@ -2951,18 +3237,65 @@ fn run_trainer_search(
                             let btn = dl_c;
                             move |_| {
                                 btn.set_sensitive(false);
-                                st2.set_label(&format!("Téléchargement : {}", crate::trainer::page_title(&page)));
-                                match crate::trainer::fetch_trainer_from_page(&r, &key, &page) {
-                                    Ok(p) => {
-                                        st2.set_label(&format!("Trainer installé : {}", p.display()));
-                                        btn.set_label("✓ Installé");
-                                    }
-                                    Err(e) => {
-                                        st2.set_label(&format!("Échec du téléchargement : {}", e));
-                                        btn.set_sensitive(true);
-                                    }
-                                }
-                                refresh(&l2, &g2, &r, &st2, &rw2, &rn2);
+                                btn.set_label("⏳ Téléchargement…");
+                                st2.set_label(&format!(
+                                    "Téléchargement : {}",
+                                    crate::trainer::page_title(&page)
+                                ));
+                                let (tx, rx) =
+                                    std::sync::mpsc::channel::<Result<PathBuf, String>>();
+                                let r_thread = r.clone();
+                                let k_thread = key.clone();
+                                let p_thread = page.clone();
+                                std::thread::spawn(move || {
+                                    let res = crate::trainer::fetch_trainer_from_page(
+                                        &r_thread, &k_thread, &p_thread,
+                                    )
+                                    .map_err(|e| format!("{e:#}"));
+                                    let _ = tx.send(res);
+                                });
+                                let rx = Rc::new(RefCell::new(rx));
+                                let btn2 = btn.clone();
+                                let st3 = st2.clone();
+                                let l3 = l2.clone();
+                                let g3 = g2.clone();
+                                let rw3 = rw2.clone();
+                                let rn3 = rn2.clone();
+                                let r3 = r.clone();
+                                gtk4::glib::timeout_add_local(
+                                    std::time::Duration::from_millis(250),
+                                    move || {
+                                        use std::sync::mpsc::TryRecvError;
+                                        match rx.borrow_mut().try_recv() {
+                                            Ok(Ok(p)) => {
+                                                st3.set_label(&format!(
+                                                    "Trainer installé : {}",
+                                                    p.display()
+                                                ));
+                                                btn2.set_label("✓ Installé");
+                                                refresh(&l3, &g3, &r3, &st3, &rw3, &rn3);
+                                                gtk4::glib::ControlFlow::Break
+                                            }
+                                            Ok(Err(e)) => {
+                                                st3.set_label(&format!(
+                                                    "Échec du téléchargement : {}",
+                                                    e
+                                                ));
+                                                btn2.set_label("⬇ Télécharger");
+                                                btn2.set_sensitive(true);
+                                                gtk4::glib::ControlFlow::Break
+                                            }
+                                            Err(TryRecvError::Empty) => {
+                                                gtk4::glib::ControlFlow::Continue
+                                            }
+                                            Err(_) => {
+                                                btn2.set_label("⬇ Télécharger");
+                                                btn2.set_sensitive(true);
+                                                gtk4::glib::ControlFlow::Break
+                                            }
+                                        }
+                                    },
+                                );
                             }
                         });
                         row.append(&vb);

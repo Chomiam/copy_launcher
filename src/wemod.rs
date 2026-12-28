@@ -555,32 +555,7 @@ fn mscoree_sources(root: &crate::config::AppRoot, game: &crate::config::Game) ->
             push(e.path().join("compatdata/pfx"));
         }
     }
-    let Ok(home) = std::env::var("HOME") else { return out };
-    let home = PathBuf::from(home);
-    let mut libraries: Vec<PathBuf> = vec![
-        home.join(".local/share/Steam"),
-        home.join(".steam/steam"),
-        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam"),
-    ];
-    for vdf in [
-        home.join(".local/share/Steam/steamapps/libraryfolders.vdf"),
-        home.join(".steam/steam/steamapps/libraryfolders.vdf"),
-        home.join(".var/app/com.valvesoftware.Steam/.local/share/Steam/steamapps/libraryfolders.vdf"),
-    ] {
-        if let Ok(txt) = std::fs::read_to_string(&vdf) {
-            for line in txt.lines() {
-                let l = line.trim();
-                if let Some(rest) = l.strip_prefix("\"path\"") {
-                    if let Some(a) = rest.find('"') {
-                        if let Some(b) = rest[a + 1..].find('"') {
-                            libraries.push(PathBuf::from(&rest[a + 1..a + 1 + b]));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for lib in libraries {
+    for lib in crate::prefix::steam_libraries() {
         if let Ok(rd) = std::fs::read_dir(lib.join("steamapps/compatdata")) {
             for e in rd.flatten() {
                 push(e.path().join("pfx"));
@@ -866,8 +841,10 @@ fn ensure_dwritecore(bin: &Path) {
     if target.is_file() {
         return;
     }
-    let tmp = std::env::temp_dir().join("copy_launcher_dwritecore.nupkg");
+    let _ = std::fs::create_dir_all(bin);
+    let tmp = bin.join(format!(".dwritecore_{}.nupkg.tmp", std::process::id()));
     if curl_to(DWRITECORE_URL, &tmp).is_err() {
+        let _ = std::fs::remove_file(&tmp);
         return;
     }
     if let Ok(out) = Command::new("unzip")

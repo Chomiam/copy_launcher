@@ -76,7 +76,26 @@ fn curl_stdout(url: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+/// Chemin sécurisé (propre à l'utilisateur) pour le cookie-jar Cloudflare de curl
+/// (évite un chemin fixe prévisible dans /tmp sur système multi-utilisateur).
+fn cookie_jar_path() -> PathBuf {
+    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from) {
+        if rt.is_dir() {
+            return rt.join("copy_launcher_cf_cookies.txt");
+        }
+    }
+    if let Some(cfg) = crate::config::config_dir() {
+        let _ = std::fs::create_dir_all(&cfg);
+        return cfg.join("cf_cookies.txt");
+    }
+    std::env::temp_dir().join(format!(
+        "copy_launcher_cf_cookies_{}.txt",
+        std::process::id()
+    ))
+}
+
 fn curl_download(url: &str, dest: &Path, referrer: &str) -> Result<()> {
+    let jar = cookie_jar_path();
     let out = Command::new("curl")
         .arg("-L")
         .arg("--max-time").arg("180")
@@ -84,8 +103,8 @@ fn curl_download(url: &str, dest: &Path, referrer: &str) -> Result<()> {
         // il renvoie 403 (vérifié : -e de la page d'où vient le lien
         // + cookie jar partagés avec la requête de l'article).
         .arg("-A").arg("Mozilla/5.0 (X11; Linux x86_64) Firefox/132.0")
-        .arg("-b").arg("/tmp/copy_launcher_cf_cookies.txt")
-        .arg("-c").arg("/tmp/copy_launcher_cf_cookies.txt")
+        .arg("-b").arg(&jar)
+        .arg("-c").arg(&jar)
         .arg("-e").arg(referrer)
         .arg(url).arg("-o").arg(dest)
         .output()
@@ -97,13 +116,14 @@ fn curl_download(url: &str, dest: &Path, referrer: &str) -> Result<()> {
 }
 
 fn url_escape(s: &str) -> String {
-    let mut out = String::new();
-    for ch in s.chars() {
-        match ch {
-            ' ' => out.push('+'),
-            '&' | '#' | '?' | '"' | '\'' => {} // ignorés (安全 simple)
-            '%' => { out.push('%'); out.push('2'); }, // %2
-            _ => out.push(ch),
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{:02X}", b)),
         }
     }
     out
@@ -328,11 +348,12 @@ fn file_name(url: &str) -> String {
 fn resolve_download_url(url: &str, page: &str) -> Option<String> {
     // -L : on suit toute la chaîne ; on lit toutes les en-têtes Location et
     // on retient la DERNIÈRE (le fichier final, ex. …Trainer.exe).
+    let jar = cookie_jar_path();
     let out = Command::new("curl")
         .arg("-sIL").arg("--max-time").arg("60")
         .arg("-A").arg("Mozilla/5.0 (X11; Linux x86_64) Firefox/132.0")
-        .arg("-b").arg("/tmp/copy_launcher_cf_cookies.txt")
-        .arg("-c").arg("/tmp/copy_launcher_cf_cookies.txt")
+        .arg("-b").arg(&jar)
+        .arg("-c").arg(&jar)
         // le serveur FLiNG exige un Referer cohérent — -e <page> sinon 403
         .arg("-e").arg(page).arg(url)
         .output().ok()?;
@@ -350,13 +371,6 @@ fn resolve_download_url(url: &str, page: &str) -> Option<String> {
     last
 }
 
-/// Télécharge le meilleur trainer d'un jeu et extrait son exécutable.
-pub fn fetch_trainer(root: &crate::config::AppRoot, title: &str) -> Result<PathBuf> {
-    let exe_name = Path::new(title).file_stem()
-        .unwrap_or_default().to_string_lossy().into_owned();
-    fetch_trainer_named(root, &exe_name, title)
-}
-
 /// Télécharge le meilleur trainer d'un jeu : le dossier cible est identifié
 /// par `dir_key` (nom de l'exe du jeu, pour rester cohérent avec list_trainers)
 /// tandis que la recherche FLiNG utilise `title` (nom d'affichage du jeu).
@@ -365,13 +379,7 @@ pub fn fetch_trainer_named(root: &crate::config::AppRoot, dir_key: &str, title: 
 
     // on repart propre : on vide le dossier du jeu (challenges HTML parasites
     // et anciens exés génériques des runs précédents) avant de télécharger.
-    if dir.exists() {
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten() {
-                let _ = std::fs::remove_dir_all(e.path());
-            }
-        }
-    }
+    clear_dir_entries(&dir);
     std::fs::create_dir_all(&dir)?;
 
     // variantes de recherche (titre complet + mots du nom collé) ; la page
@@ -485,16 +493,18 @@ fn download_from_page(dir: &Path, page: &str) -> Result<PathBuf> {
             continue;
         }
 
-        // un challenge HTML (~5 Ko, « Just a moment… ») n'est pas un zip :
-        // on vérifie le magic bytes avant extraction. Un lien « downloads/… »
-        // qui renvoie du HTML doit être écarté (il n'est pas extrait).
-        let head: Vec<u8> = std::fs::read(&dest).map(|v| v.iter().take(4).cloned().collect()).unwrap_or_default();
+        // un challenge HTML (~5 Ko, « Just a moment… ») n'est pas une archive :
+        // on vérifie les magic bytes (ZIP / 7z / RAR) avant extraction.
+        let head: Vec<u8> = std::fs::read(&dest)
+            .map(|v| v.into_iter().take(6).collect())
+            .unwrap_or_default();
         let lower_dest = dest.to_string_lossy().to_lowercase();
-        if (head.len() == 4 && head.starts_with(b"PK")) || lower_dest.ends_with(".zip") {
-            let _ = Command::new("unzip").arg("-o").arg("-q").arg(&dest).arg("-d").arg(dir)
-                .output(); // best-effort (ou 7z / bsdtar si présents)
-        } else if lower_dest.ends_with(".exe") || lower_dest.ends_with(".msi") {
-            // déjà un fichier : rien à faire
+        let is_html = head.starts_with(b"<!") || head.starts_with(b"<h") || head.starts_with(b"<H");
+        if !is_html {
+            extract_archive(&dest, &head, &lower_dest, dir);
+        } else {
+            let _ = std::fs::remove_file(&dest);
+            continue;
         }
 
         // dest est lui-même un .exe résolu (ex. …Trainer.exe) : c'est lui
@@ -566,8 +576,8 @@ fn collect_exes(dir: &Path) -> Result<Vec<PathBuf>> {
 
 /// Trouve le meilleur .exe téléchargé pour un jeu (le trainer).
 pub fn find_latest_trainer(root: &crate::config::AppRoot, exe: &Path) -> Option<PathBuf> {
-    let name = exe.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let dir = game_trainers_dir(root, &name);
+    let key = root.resolve_game_key(exe);
+    let dir = game_trainers_dir(root, &key);
     if !dir.exists() { return None; }
     // (score, mtime, chemin) — on privilégie les fichiers dont le nom contient
     // « trainer », puis le plus récent.
@@ -592,8 +602,8 @@ pub fn find_latest_trainer(root: &crate::config::AppRoot, exe: &Path) -> Option<
 /// et le GUI du trainer s'affiche (pas de conflit de lock pfx.lock).
 /// Tous les exécutables trainer téléchargés pour un jeu (menu déroulant UI).
 pub fn list_trainers(root: &crate::config::AppRoot, exe: &Path) -> Vec<PathBuf> {
-    let name = exe.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-    let dir = game_trainers_dir(root, &name);
+    let key = root.resolve_game_key(exe);
+    let dir = game_trainers_dir(root, &key);
     let mut v = collect_exes(&dir).unwrap_or_default();
     v.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
     v
@@ -606,4 +616,116 @@ pub fn spawn_trainer(root: &crate::config::AppRoot, game: &crate::config::Game, 
         .or_else(|| find_latest_trainer(root, &game.exe))?;
     let prefix_dir = root.game_prefix(&game.exe);
     crate::prefix::run_prefixed(&prefix_dir, &t, game.proton.as_deref().map(Path::new), &[]).ok()
+}
+
+/// Supprime fichiers, liens symboliques et sous-dossiers d'un répertoire
+/// (`remove_dir_all` seul échoue avec ENOTDIR sur les fichiers ordinaires).
+fn clear_dir_entries(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        match std::fs::symlink_metadata(&p) {
+            Ok(md) if md.file_type().is_dir() => {
+                let _ = std::fs::remove_dir_all(&p);
+            }
+            Ok(_) => {
+                let _ = std::fs::remove_file(&p);
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+/// Extrait une archive trainer (.zip, .7z, .rar) dans `dir` en essayant les
+/// extracteurs disponibles sur le système (unzip, 7z/7za/7zr, unrar/unar, bsdtar).
+fn extract_archive(dest: &Path, head: &[u8], lower_dest: &str, dir: &Path) {
+    let is_zip = head.starts_with(b"PK") || lower_dest.ends_with(".zip");
+    let is_7z = head.starts_with(b"7z\xBC\xAF\x27\x1C") || lower_dest.ends_with(".7z");
+    let is_rar = head.starts_with(b"Rar!") || lower_dest.ends_with(".rar");
+    let out_arg = format!("-o{}", dir.display());
+
+    if is_zip {
+        if Command::new("unzip")
+            .args(["-o", "-q"])
+            .arg(dest)
+            .arg("-d")
+            .arg(dir)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+        {
+            return;
+        }
+    }
+    if is_zip || is_7z || is_rar {
+        for bin in ["7z", "7za", "7zr"] {
+            if Command::new(bin)
+                .args(["x", "-y", &out_arg])
+                .arg(dest)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+            {
+                return;
+            }
+        }
+        if is_rar {
+            let mut dir_slash = dir.as_os_str().to_os_string();
+            dir_slash.push("/");
+            if Command::new("unrar")
+                .args(["x", "-o+", "-inul"])
+                .arg(dest)
+                .arg(&dir_slash)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+            {
+                return;
+            }
+            if Command::new("unar")
+                .args(["-f", "-q", "-o"])
+                .arg(dir)
+                .arg(dest)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+            {
+                return;
+            }
+        }
+        let _ = Command::new("bsdtar")
+            .arg("-xf")
+            .arg(dest)
+            .arg("-C")
+            .arg(dir)
+            .output();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn url_escape_encodes_percent_and_unicode_properly() {
+        assert_eq!(url_escape("100% Orange Juice"), "100%25+Orange+Juice");
+        assert_eq!(url_escape("Pokémon & Co"), "Pok%C3%A9mon+%26+Co");
+    }
+
+    #[test]
+    fn clear_dir_entries_removes_files_and_subdirs() {
+        let dir = std::env::temp_dir().join(format!("cl_trainer_clean_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("old_trainer.exe"), b"MZ").unwrap();
+        std::fs::write(dir.join("challenge.html"), b"<html>").unwrap();
+        std::fs::write(dir.join("sub/nested.txt"), b"x").unwrap();
+
+        clear_dir_entries(&dir);
+
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
