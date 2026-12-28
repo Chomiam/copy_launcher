@@ -18,6 +18,10 @@ use gtk4::{
 use crate::config::AppRoot;
 use crate::wemod::{self, WemodInstallEvent};
 
+thread_local! {
+    static WEMOD_BANNER: RefCell<Option<gtk4::glib::WeakRef<GtkBox>>> = const { RefCell::new(None) };
+}
+
 const APP_CSS: &str = r#"
 .toolbar-box {
     background-color: alpha(currentColor, 0.04);
@@ -284,26 +288,45 @@ pub fn build_wemod_banner(
 
     banner.append(&text_col);
     banner.append(&install_btn);
+
+    let weak = banner.downgrade();
+    WEMOD_BANNER.with(|slot| {
+        *slot.borrow_mut() = Some(weak);
+    });
+
     banner
+}
+
+/// Met immédiatement à jour la visibilité de la bannière WeMod principale
+/// (masquée dès que WeMod est installé, réaffichée s'il est désinstallé).
+pub fn sync_wemod_banner(root: &AppRoot) {
+    let should_show = !wemod::is_installed(root);
+    WEMOD_BANNER.with(|slot| {
+        if let Some(weak) = slot.borrow().as_ref()
+            && let Some(banner) = weak.upgrade()
+        {
+            banner.set_visible(should_show);
+        }
+    });
 }
 
 /// Synchronise la visibilité de la bannière `wemod-banner` présente dans le
 /// conteneur principal à partir de l'état réel de `wemod::is_installed(root)`.
+/// Parcourt tous les ancêtres (car `ScrolledWindow` intercale un `GtkViewport`).
 pub fn sync_banner_from_list(list: &gtk4::ListBox, root: &AppRoot) {
-    let Some(scroll) = list.parent() else {
-        return;
-    };
-    let Some(content) = scroll.parent() else {
-        return;
-    };
+    sync_wemod_banner(root);
     let should_show = !wemod::is_installed(root);
-    let mut child = content.first_child();
-    while let Some(w) = child {
-        if w.widget_name() == "wemod-banner" {
-            w.set_visible(should_show);
-            break;
+    let mut anc = list.parent();
+    while let Some(container) = anc {
+        let mut child = container.first_child();
+        while let Some(w) = child {
+            if w.widget_name() == "wemod-banner" {
+                w.set_visible(should_show);
+                return;
+            }
+            child = w.next_sibling();
         }
-        child = w.next_sibling();
+        anc = container.parent();
     }
 }
 
@@ -403,6 +426,7 @@ pub fn open_wemod_install_popup(
             "WeMod est déjà installé : {}",
             wemod::pick_exe(root).display()
         ));
+        sync_wemod_banner(root);
         (on_changed)();
         return;
     }
@@ -514,6 +538,7 @@ pub fn open_wemod_install_popup(
     let rx = Rc::new(RefCell::new(rx));
     let st_c = status.clone();
     let win_c = win.clone();
+    let root_done = root.clone();
     gtk4::glib::timeout_add_local(Duration::from_millis(80), move || {
         loop {
             match rx.borrow_mut().try_recv() {
@@ -548,6 +573,7 @@ pub fn open_wemod_install_popup(
                     close_btn.set_label("✓ Terminer");
                     close_btn.add_css_class("btn-launch-green");
                     close_btn.set_sensitive(true);
+                    sync_wemod_banner(&root_done);
                     (on_changed)();
 
                     let w_auto = win_c.clone();
@@ -644,14 +670,25 @@ pub fn build_deps_wemod_section(
                 let r = root.clone();
                 let st = status.clone();
                 let cb = on_changed.clone();
-                move |_| match wemod::uninstall(&r) {
-                    Ok(()) => {
-                        st.set_label("WeMod a été désinstallé.");
-                        (cb)();
-                        populate(&c, &dw, &r, &st, &cb);
-                    }
-                    Err(e) => {
-                        st.set_label(&format!("Désinstallation de WeMod : échec — {e:#}"));
+                move |btn| {
+                    btn.set_sensitive(false);
+                    match wemod::uninstall(&r) {
+                        Ok(()) => {
+                            st.set_label("WeMod a été désinstallé.");
+                            sync_wemod_banner(&r);
+                            (cb)();
+                            let (c2, dw2, r2, st2, cb2) =
+                                (c.clone(), dw.clone(), r.clone(), st.clone(), cb.clone());
+                            // Décale la reconstruction hors du handler clicked pour ne pas
+                            // détruire `uninst_btn` pendant le dispatch GTK du clic.
+                            gtk4::glib::idle_add_local_once(move || {
+                                populate(&c2, &dw2, &r2, &st2, &cb2);
+                            });
+                        }
+                        Err(e) => {
+                            btn.set_sensitive(true);
+                            st.set_label(&format!("Désinstallation de WeMod : échec — {e:#}"));
+                        }
                     }
                 }
             });
