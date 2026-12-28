@@ -42,7 +42,9 @@ fn login_freshness(dir: &Path) -> Option<SystemTime> {
     };
     for rel in ["Local Storage/leveldb", "App/init.json"] {
         let p = dir.join(rel);
-        let Ok(md) = std::fs::metadata(&p) else { continue };
+        let Ok(md) = std::fs::metadata(&p) else {
+            continue;
+        };
         if md.is_file() {
             if let Ok(t) = md.modified() {
                 bump(t);
@@ -92,10 +94,20 @@ pub fn ensure_login_dir(root: &AppRoot) -> Result<PathBuf> {
             "Games",
         ];
         for rel in PORTABLE_PARENTS {
-            let base = if rel.is_empty() { home.clone() } else { home.join(rel) };
-            let Ok(rd) = std::fs::read_dir(&base) else { continue };
+            let base = if rel.is_empty() {
+                home.clone()
+            } else {
+                home.join(rel)
+            };
+            let Ok(rd) = std::fs::read_dir(&base) else {
+                continue;
+            };
             for entry in rd.flatten() {
-                if entry.file_name().to_string_lossy().starts_with("copy_launcher") {
+                if entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("copy_launcher")
+                {
                     add(entry.path().join("wemod/login"));
                 }
             }

@@ -46,7 +46,10 @@ fn wait_child_cancellable(
             return Ok(None);
         }
         on_tick(t0.elapsed().as_secs_f64());
-        match child.try_wait().context("erreur de suivi du sous-processus")? {
+        match child
+            .try_wait()
+            .context("erreur de suivi du sous-processus")?
+        {
             Some(status) => return Ok(Some(status)),
             None => std::thread::sleep(Duration::from_millis(100)),
         }
@@ -55,7 +58,15 @@ fn wait_child_cancellable(
 
 pub(super) fn curl_text(url: &str) -> Result<String> {
     let out = Command::new("curl")
-        .args(["-sL", "--fail", "--connect-timeout", "15", "--max-time", "60", url])
+        .args([
+            "-sL",
+            "--fail",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "60",
+            url,
+        ])
         .output()
         .context("curl (métadonnées WeMod)")?;
     if !out.status.success() {
@@ -66,7 +77,15 @@ pub(super) fn curl_text(url: &str) -> Result<String> {
 
 pub(super) fn curl_to(url: &str, dest: &Path) -> Result<()> {
     let out = Command::new("curl")
-        .args(["-sL", "--fail", "--connect-timeout", "15", "--max-time", "900", "-o"])
+        .args([
+            "-sL",
+            "--fail",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "900",
+            "-o",
+        ])
         .arg(dest)
         .arg(url)
         .output()
@@ -81,10 +100,10 @@ pub(super) fn curl_to(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Extrait `(url, taille_en_octets)` depuis le manifeste Squirrel `RELEASES`
-/// (`<sha1> <url> <taille>`). Privilégie un paquet `-full.nupkg`.
-pub(super) fn parse_releases_entry(rel: &str) -> Option<(String, Option<u64>)> {
-    let mut fallback: Option<(String, Option<u64>)> = None;
+/// Extrait `(url, taille_en_octets, sha1_attendu)` depuis le manifeste Squirrel
+/// `RELEASES` (`<sha1> <url> <taille>`). Privilégie un paquet `-full.nupkg`.
+pub(super) fn parse_releases_entry(rel: &str) -> Option<(String, Option<u64>, Option<String>)> {
+    let mut fallback: Option<(String, Option<u64>, Option<String>)> = None;
     for raw_line in rel.lines() {
         let line = raw_line.trim().trim_start_matches('\u{feff}');
         if line.is_empty() {
@@ -94,16 +113,20 @@ pub(super) fn parse_releases_entry(rel: &str) -> Option<(String, Option<u64>)> {
         let Some(url_idx) = tokens.iter().position(|t| t.starts_with("http")) else {
             continue;
         };
+        let sha1 = (url_idx > 0).then(|| tokens[url_idx - 1]).and_then(|h| {
+            (h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| h.to_ascii_lowercase())
+        });
         let url = tokens[url_idx].to_string();
         let size = tokens
             .iter()
             .skip(url_idx + 1)
             .find_map(|t| t.parse::<u64>().ok());
         if url.contains("-full.nupkg") {
-            return Some((url, size));
+            return Some((url, size, sha1));
         }
         if fallback.is_none() {
-            fallback = Some((url, size));
+            fallback = Some((url, size, sha1));
         }
     }
     fallback
@@ -118,7 +141,15 @@ fn curl_to_with_progress(
 ) -> Result<()> {
     let _ = std::fs::remove_file(dest);
     let mut child = Command::new("curl")
-        .args(["-fL", "-sS", "--connect-timeout", "15", "--max-time", "900", "-o"])
+        .args([
+            "-fL",
+            "-sS",
+            "--connect-timeout",
+            "15",
+            "--max-time",
+            "900",
+            "-o",
+        ])
         .arg(dest)
         .arg(url)
         .stderr(Stdio::piped())
@@ -185,10 +216,28 @@ pub(super) fn download_latest(
     if cancel.load(Ordering::Relaxed) {
         anyhow::bail!("Installation annulée.");
     }
-    let (url, expected_size) =
+    let (url, expected_size, expected_sha1) =
         parse_releases_entry(&rel).context("URL de téléchargement WeMod introuvable (RELEASES)")?;
     let nupkg = dir.join("WeMod.nupkg");
     curl_to_with_progress(&url, &nupkg, expected_size, tx, cancel)?;
+
+    if let Some(exp_hash) = expected_sha1 {
+        emit_progress(
+            tx,
+            "Vérification de l'intégrité cryptographique SHA-1…",
+            Some(0.82),
+            "Contrôle de l'archive WeMod téléchargée…",
+        );
+        let actual_hash = crate::crypto::sha1_file(&nupkg)?;
+        if !actual_hash.eq_ignore_ascii_case(&exp_hash) {
+            let _ = std::fs::remove_file(&nupkg);
+            anyhow::bail!(
+                "échec du contrôle SHA-1 de WeMod (attendu : {}, obtenu : {})",
+                exp_hash,
+                actual_hash
+            );
+        }
+    }
 
     let tmp = dir.join(".extract");
     let _ = std::fs::remove_dir_all(&tmp);
@@ -253,7 +302,15 @@ pub(super) fn ensure_dwritecore(
     let _ = std::fs::create_dir_all(bin);
     let tmp = bin.join(format!(".dwritecore_{}.nupkg.tmp", std::process::id()));
     let Ok(mut child) = Command::new("curl")
-        .args(["-sL", "--fail", "--connect-timeout", "8", "--max-time", "30", "-o"])
+        .args([
+            "-sL",
+            "--fail",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "30",
+            "-o",
+        ])
         .arg(&tmp)
         .arg(DWRITECORE_URL)
         .spawn()
@@ -314,14 +371,18 @@ mod tests {
     use super::parse_releases_entry;
 
     #[test]
-    fn parses_releases_with_bom_and_prefers_full_nupkg() {
-        let sample = "\u{feff}AAA111 https://storage-cdn.wemod.com/app/releases/stable/Wand-12.81.0-delta.nupkg 14200000\n\
-                      F7084F https://storage-cdn.wemod.com/app/releases/stable/Wand-12.82.0-full.nupkg 273225028\n";
-        let (url, size) = parse_releases_entry(sample).expect("entry");
+    fn parses_releases_with_bom_sha1_and_prefers_full_nupkg() {
+        let sample = "\u{feff}0123456789abcdef0123456789abcdef01234567 https://storage-cdn.wemod.com/app/releases/stable/Wand-12.81.0-delta.nupkg 14200000\n\
+                      F7084FAABBCCDDEEFF00112233445566778899AA https://storage-cdn.wemod.com/app/releases/stable/Wand-12.82.0-full.nupkg 273225028\n";
+        let (url, size, sha1) = parse_releases_entry(sample).expect("entry");
         assert_eq!(
             url,
             "https://storage-cdn.wemod.com/app/releases/stable/Wand-12.82.0-full.nupkg"
         );
         assert_eq!(size, Some(273_225_028));
+        assert_eq!(
+            sha1.as_deref(),
+            Some("f7084faabbccddeeff00112233445566778899aa")
+        );
     }
 }

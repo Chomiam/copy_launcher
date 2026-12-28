@@ -22,7 +22,7 @@ use crate::config::AppRoot;
 
 pub use dotnet::needs_first_setup;
 pub use install::{WemodInstallEvent, install_with_progress, uninstall};
-pub use launch::launch_with_game;
+pub use launch::launch_with_game_and_policy;
 pub use session::ensure_login_dir;
 
 /// Racine des données WeMod : `<programme>/wemod/`.

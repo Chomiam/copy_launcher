@@ -8,8 +8,8 @@
 //   Fedora Silverblue/Kinoite, MicroOS : /var/home, /run/host, /var/mnt, /run/media).
 // ============================================================================
 
-use std::path::{Path, PathBuf};
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 
 /// Un jeu trouvé dans un launcher externe.
 #[derive(Debug, Clone)]
@@ -102,18 +102,39 @@ fn scan_steam() -> Vec<FoundGame> {
     let mut out = Vec::new();
     for lib in crate::prefix::steam_libraries() {
         let steamapps = lib.join("steamapps");
-        let Ok(rd) = std::fs::read_dir(&steamapps) else { continue };
+        let Ok(rd) = std::fs::read_dir(&steamapps) else {
+            continue;
+        };
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().to_string();
-            if !fname.starts_with("appmanifest_") || !fname.ends_with(".acf") { continue; }
-            let Ok(txt) = std::fs::read_to_string(e.path()) else { continue };
-            let name = txt.lines().filter_map(|l| vdf_value(l, "name")).next()
-                .unwrap_or_default().trim().to_string();
-            let installdir = txt.lines().filter_map(|l| vdf_value(l, "installdir")).next().unwrap_or_default();
-            if name.is_empty() || installdir.is_empty() || is_steam_junk(&name) { continue; }
+            if !fname.starts_with("appmanifest_") || !fname.ends_with(".acf") {
+                continue;
+            }
+            let Ok(txt) = std::fs::read_to_string(e.path()) else {
+                continue;
+            };
+            let name = txt
+                .lines()
+                .filter_map(|l| vdf_value(l, "name"))
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let installdir = txt
+                .lines()
+                .filter_map(|l| vdf_value(l, "installdir"))
+                .next()
+                .unwrap_or_default();
+            if name.is_empty() || installdir.is_empty() || is_steam_junk(&name) {
+                continue;
+            }
             let gdir = steamapps.join("common").join(&installdir);
             if let Some(exe) = best_exe(&gdir, &name) {
-                out.push(FoundGame { source: "Steam", name, exe });
+                out.push(FoundGame {
+                    source: "Steam",
+                    name,
+                    exe,
+                });
             }
         }
     }
@@ -127,15 +148,32 @@ pub fn scan_steam_linux_native() -> Vec<NativeLinuxSteamGame> {
     let mut seen_dirs: Vec<PathBuf> = Vec::new();
     for lib in crate::prefix::steam_libraries() {
         let steamapps = lib.join("steamapps");
-        let Ok(rd) = std::fs::read_dir(&steamapps) else { continue };
+        let Ok(rd) = std::fs::read_dir(&steamapps) else {
+            continue;
+        };
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().to_string();
-            if !fname.starts_with("appmanifest_") || !fname.ends_with(".acf") { continue; }
-            let Ok(txt) = std::fs::read_to_string(e.path()) else { continue };
-            let name = txt.lines().filter_map(|l| vdf_value(l, "name")).next()
-                .unwrap_or_default().trim().to_string();
-            let installdir = txt.lines().filter_map(|l| vdf_value(l, "installdir")).next().unwrap_or_default();
-            if name.is_empty() || installdir.is_empty() || is_steam_junk(&name) { continue; }
+            if !fname.starts_with("appmanifest_") || !fname.ends_with(".acf") {
+                continue;
+            }
+            let Ok(txt) = std::fs::read_to_string(e.path()) else {
+                continue;
+            };
+            let name = txt
+                .lines()
+                .filter_map(|l| vdf_value(l, "name"))
+                .next()
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let installdir = txt
+                .lines()
+                .filter_map(|l| vdf_value(l, "installdir"))
+                .next()
+                .unwrap_or_default();
+            if name.is_empty() || installdir.is_empty() || is_steam_junk(&name) {
+                continue;
+            }
             let gdir = steamapps.join("common").join(&installdir);
             if !gdir.is_dir() || best_exe(&gdir, &name).is_some() {
                 continue;
@@ -179,14 +217,25 @@ fn scan_heroic() -> Vec<FoundGame> {
         }
     }
     for root in roots {
-        for sub in ["legendaryConfig", "gog_store", "nile_config", "sideload_apps"] {
+        for sub in [
+            "legendaryConfig",
+            "gog_store",
+            "nile_config",
+            "sideload_apps",
+        ] {
             let dir = root.join(sub);
-            if !dir.is_dir() { continue; }
+            if !dir.is_dir() {
+                continue;
+            }
             let mut files = Vec::new();
             json_files(&dir, 4, &mut files);
             for f in files {
-                let Ok(txt) = std::fs::read_to_string(&f) else { continue };
-                let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+                let Ok(txt) = std::fs::read_to_string(&f) else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
                 out.extend(heroic_games_from_json(&v, &f));
             }
         }
@@ -196,8 +245,12 @@ fn scan_heroic() -> Vec<FoundGame> {
 
 /// Collecte les fichiers *.json sous un dossier (récursif, profondeur bornée).
 fn json_files(dir: &Path, depth: u32, out: &mut Vec<PathBuf>) {
-    if depth == 0 { return; }
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    if depth == 0 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
@@ -215,13 +268,17 @@ fn heroic_games_from_json(v: &Value, file: &Path) -> Vec<FoundGame> {
     match v {
         Value::Array(items) => {
             for it in items {
-                if let Some(fg) = heroic_game_from_json(it, file) { out.push(fg); }
+                if let Some(fg) = heroic_game_from_json(it, file) {
+                    out.push(fg);
+                }
             }
         }
         Value::Object(m) => {
             if let Some(items) = m.get("installed").and_then(|x| x.as_array()) {
                 for it in items {
-                    if let Some(fg) = heroic_game_from_json(it, file) { out.push(fg); }
+                    if let Some(fg) = heroic_game_from_json(it, file) {
+                        out.push(fg);
+                    }
                 }
             } else if let Some(fg) = heroic_game_from_json(v, file) {
                 out.push(fg);
@@ -240,25 +297,41 @@ fn heroic_game_from_json(v: &Value, file: &Path) -> Option<FoundGame> {
     collect_strings(v, &mut |k, s| {
         let kl = k.to_lowercase();
         if name.is_none()
-            && (kl == "appname" || kl == "title" || kl == "name" || kl == "game_name" || kl == "displayname")
+            && (kl == "appname"
+                || kl == "title"
+                || kl == "name"
+                || kl == "game_name"
+                || kl == "displayname")
+            && !s.trim().is_empty()
         {
-            if !s.trim().is_empty() { name = Some(s.trim().to_string()); }
+            name = Some(s.trim().to_string());
         }
-        if s.starts_with('/') { paths.push(s.to_string()); }
+        if s.starts_with('/') {
+            paths.push(s.to_string());
+        }
     });
-    let name = name.or_else(|| {
-        file.file_stem().map(|f| f.to_string_lossy().into_owned())
-    })?;
+    let name = name.or_else(|| file.file_stem().map(|f| f.to_string_lossy().into_owned()))?;
     for p in &paths {
         let pb = crate::prefix::resolve_host_path(Path::new(p));
         if pb.is_dir() {
             if let Some(exe) = best_exe(&pb, &name) {
-                return Some(FoundGame { source: "Heroic", name, exe });
+                return Some(FoundGame {
+                    source: "Heroic",
+                    name,
+                    exe,
+                });
             }
         } else if pb.is_file()
-            && pb.extension().map(|x| x.to_string_lossy().eq_ignore_ascii_case("exe")).unwrap_or(false)
+            && pb
+                .extension()
+                .map(|x| x.to_string_lossy().eq_ignore_ascii_case("exe"))
+                .unwrap_or(false)
         {
-            return Some(FoundGame { source: "Heroic", name, exe: pb });
+            return Some(FoundGame {
+                source: "Heroic",
+                name,
+                exe: pb,
+            });
         }
     }
     None
@@ -274,7 +347,11 @@ fn collect_strings(v: &Value, f: &mut dyn FnMut(&str, &str)) {
                 }
             }
         }
-        Value::Array(a) => { for x in a { collect_strings(x, f); } }
+        Value::Array(a) => {
+            for x in a {
+                collect_strings(x, f);
+            }
+        }
         _ => {}
     }
 }
@@ -307,17 +384,29 @@ fn scan_heroic_folders() -> Vec<FoundGame> {
     }
 
     for root in roots {
-        let Ok(rd) = std::fs::read_dir(&root) else { continue };
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
-            if !p.is_dir() { continue; }
-            let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            if !p.is_dir() {
+                continue;
+            }
+            let name = p
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
             let n = name.to_lowercase();
             if n == "prefixes" || n == "downloads" || n == "shortcuts" || n.starts_with('.') {
                 continue;
             }
             if let Some(exe) = best_exe(&p, &name) {
-                out.push(FoundGame { source: "Heroic", name, exe });
+                out.push(FoundGame {
+                    source: "Heroic",
+                    name,
+                    exe,
+                });
             }
         }
     }
@@ -350,7 +439,9 @@ fn scan_lutris() -> Vec<FoundGame> {
         }
     }
     for dir in dirs {
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
         for e in rd.flatten() {
             let p = e.path();
             let is_yml = p
@@ -363,7 +454,9 @@ fn scan_lutris() -> Vec<FoundGame> {
             if !is_yml {
                 continue;
             }
-            let Ok(txt) = std::fs::read_to_string(&p) else { continue };
+            let Ok(txt) = std::fs::read_to_string(&p) else {
+                continue;
+            };
             if let Some(fg) = parse_lutris_yaml(&txt, &p) {
                 out.push(fg);
             }
@@ -466,11 +559,15 @@ fn scan_bottles() -> Vec<FoundGame> {
         }
     }
     for bottles_dir in roots {
-        let Ok(rd) = std::fs::read_dir(&bottles_dir) else { continue };
+        let Ok(rd) = std::fs::read_dir(&bottles_dir) else {
+            continue;
+        };
         for b in rd.flatten() {
             let bottle_path = b.path();
             let yml = bottle_path.join("bottle.yml");
-            let Ok(txt) = std::fs::read_to_string(&yml) else { continue };
+            let Ok(txt) = std::fs::read_to_string(&yml) else {
+                continue;
+            };
             out.extend(parse_bottle_yaml(&txt, &bottle_path));
         }
     }
@@ -484,13 +581,16 @@ fn parse_bottle_yaml(txt: &str, bottle_dir: &Path) -> Vec<FoundGame> {
     let mut cur_path: Option<String> = None;
 
     let flush = |name: Option<String>, path: Option<String>, out: &mut Vec<FoundGame>| {
-        let (Some(nm), Some(raw_p)) = (name, path) else { return };
-        let resolved = if raw_p.starts_with("C:\\") || raw_p.starts_with("c:\\") || raw_p.starts_with("C:/") {
-            let rel = raw_p[3..].replace('\\', "/");
-            bottle_dir.join("drive_c").join(rel)
-        } else {
-            crate::prefix::resolve_host_path(Path::new(&raw_p))
+        let (Some(nm), Some(raw_p)) = (name, path) else {
+            return;
         };
+        let resolved =
+            if raw_p.starts_with("C:\\") || raw_p.starts_with("c:\\") || raw_p.starts_with("C:/") {
+                let rel = raw_p[3..].replace('\\', "/");
+                bottle_dir.join("drive_c").join(rel)
+            } else {
+                crate::prefix::resolve_host_path(Path::new(&raw_p))
+            };
         if is_exe_file(&resolved) && !is_junk_exe(&resolved) {
             out.push(FoundGame {
                 source: "Bottles",
@@ -557,18 +657,32 @@ fn scan_faugus() -> Vec<FoundGame> {
         }
     }
     for f in files {
-        let Ok(txt) = std::fs::read_to_string(&f) else { continue };
-        let Ok(v) = serde_json::from_str::<Value>(&txt) else { continue };
+        let Ok(txt) = std::fs::read_to_string(&f) else {
+            continue;
+        };
+        let Ok(v) = serde_json::from_str::<Value>(&txt) else {
+            continue;
+        };
         let items: Vec<Value> = match &v {
             Value::Array(a) => a.clone(),
-            Value::Object(m) => m.get("games").and_then(|g| g.as_array()).cloned().unwrap_or_default(),
+            Value::Object(m) => m
+                .get("games")
+                .and_then(|g| g.as_array())
+                .cloned()
+                .unwrap_or_default(),
             _ => continue,
         };
         for it in items {
-            let title = it.get("title").and_then(|t| t.as_str()).unwrap_or("").trim();
+            let title = it
+                .get("title")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim();
             let path = it.get("path").and_then(|p| p.as_str()).unwrap_or("");
             let hidden = it.get("hidden").and_then(|x| x.as_bool()).unwrap_or(false);
-            if title.is_empty() || path.is_empty() || hidden { continue; }
+            if title.is_empty() || path.is_empty() || hidden {
+                continue;
+            }
             let pb = crate::prefix::resolve_host_path(Path::new(path));
             let exe = if pb.is_dir() {
                 best_exe(&pb, title)
@@ -578,7 +692,11 @@ fn scan_faugus() -> Vec<FoundGame> {
                 None
             };
             if let Some(exe) = exe {
-                out.push(FoundGame { source: "Faugus", name: title.to_string(), exe });
+                out.push(FoundGame {
+                    source: "Faugus",
+                    name: title.to_string(),
+                    exe,
+                });
             }
         }
     }
@@ -587,13 +705,45 @@ fn scan_faugus() -> Vec<FoundGame> {
 
 // ------------------------------------------------------------------- commun --
 
-/// Noms d'exécutables qui ne sont pas le jeu lui-même.
+/// Noms d'exécutables auxiliaires (anti-triche, crash handlers, redistribuables)
+/// qui ne sont jamais le jeu lui-même.
 fn is_junk_exe(p: &Path) -> bool {
-    let n = p.file_name()
+    let n = p
+        .file_name()
         .map(|f| f.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    ["unins", "vcredist", "dxsetup", "crash", "redist", "dotnet", "windowsdesktop", "workshop"]
-        .iter().any(|x| n.contains(x))
+    [
+        "unins",
+        "vcredist",
+        "dxsetup",
+        "crash",
+        "redist",
+        "dotnet",
+        "windowsdesktop",
+        "workshop",
+        "easyanticheat",
+        "eac_launcher",
+        "battleye",
+        "beservice",
+        "beclient",
+        "unrealcefsubprocess",
+        "cephtmlengine",
+        "zfgamebrowser",
+        "bugsplat",
+        "crs-handler",
+    ]
+    .iter()
+    .any(|x| n.contains(x))
+}
+
+fn is_protected_stub_exe(p: &Path) -> bool {
+    p.file_stem()
+        .map(|s| {
+            s.to_string_lossy()
+                .to_ascii_lowercase()
+                .ends_with("_protected")
+        })
+        .unwrap_or(false)
 }
 
 fn is_exe_file(p: &Path) -> bool {
@@ -607,7 +757,9 @@ fn is_exe_file(p: &Path) -> bool {
 /// (0 = dossier lui-même). Les exés profonds (bin/x64/…) sont trouvés ainsi ;
 /// le tri garde la préférence pour les exés de premier niveau.
 fn collect_exes_depth(dir: &Path, depth: u32, max: u32, out: &mut Vec<(bool, u64, PathBuf)>) {
-    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in rd.flatten() {
         let p = e.path();
         if p.is_dir() {
@@ -627,7 +779,10 @@ fn size_of(p: &Path) -> u64 {
 /// Normalise un nom pour comparaison : minuscules, sans caractères non
 /// alphanumériques (« Cyberpunk 2077 » → « cyberpunk2077 »).
 fn norm(s: &str) -> String {
-    s.chars().filter(|c| c.is_alphanumeric()).flat_map(|c| c.to_lowercase()).collect()
+    s.chars()
+        .filter(|c| c.is_alphanumeric())
+        .flat_map(|c| c.to_lowercase())
+        .collect()
 }
 
 /// Meilleur .exe d'un dossier de jeu (profondeur 2 maximum) :
@@ -638,10 +793,13 @@ fn best_exe(dir: &Path, game: &str) -> Option<PathBuf> {
     let gnorm = norm(game);
     let mut candidates: Vec<(bool, u64, PathBuf)> = Vec::new(); // (top-level, taille, chemin)
     collect_exes_depth(dir, 0, 3, &mut candidates);
-    if candidates.is_empty() { return None; }
+    if candidates.is_empty() {
+        return None;
+    }
     // correspondance nom du jeu ↔ nom de l'exe (limite de 4 caractères sur
     // l'exe pour éviter les faux positifs « Mode » ↔ « X-Mode »)
-    let mut matched: Vec<(bool, u64, PathBuf)> = candidates.iter()
+    let mut matched: Vec<(bool, u64, PathBuf)> = candidates
+        .iter()
         .filter(|(_, _, p)| {
             let stem = norm(&p.file_stem().unwrap_or_default().to_string_lossy());
             stem.len() >= 3 && (stem == gnorm || gnorm.contains(&stem) || stem.contains(&gnorm))
@@ -649,13 +807,20 @@ fn best_exe(dir: &Path, game: &str) -> Option<PathBuf> {
         .cloned()
         .collect();
     if !matched.is_empty() {
-        // top-level d'abord, puis le plus gros
-        matched.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        // top-level d'abord, puis non-_protected avant *_protected.exe, puis le plus gros
+        matched.sort_by(|a, b| {
+            b.0.cmp(&a.0)
+                .then_with(|| is_protected_stub_exe(&a.2).cmp(&is_protected_stub_exe(&b.2)))
+                .then_with(|| b.1.cmp(&a.1))
+        });
         return Some(matched.remove(0).2);
     }
-    // sinon le plus gros (top-level d'abord)
     let mut all = candidates;
-    all.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    all.sort_by(|a, b| {
+        b.0.cmp(&a.0)
+            .then_with(|| is_protected_stub_exe(&a.2).cmp(&is_protected_stub_exe(&b.2)))
+            .then_with(|| b.1.cmp(&a.1))
+    });
     all.into_iter().next().map(|(_, _, p)| p)
 }
 
@@ -674,10 +839,7 @@ mod tests {
 
         // 1. Lutris YAML avec chemin `/run/host/...` issu d'un sandbox Flatpak sur distro atomique
         let flatpak_path = format!("/run/host{}", win_exe.display());
-        let lutris_yml = format!(
-            "game:\n  exe: '{}'\n  prefix: /some/pfx\n",
-            flatpak_path
-        );
+        let lutris_yml = format!("game:\n  exe: '{}'\n  prefix: /some/pfx\n", flatpak_path);
         let fg = parse_lutris_yaml(&lutris_yml, Path::new("cool-rpg-1712345678.yml")).unwrap();
         assert_eq!(fg.source, "Lutris");
         assert_eq!(fg.name, "Cool Rpg");
@@ -698,6 +860,29 @@ External_Programs:
         assert_eq!(b_games[0].name, "Cool RPG Bottle");
         assert_eq!(b_games[0].exe, win_exe);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn best_exe_prefers_real_binary_over_anticheat_and_protected_stub() {
+        let dir = std::env::temp_dir().join(format!("cl_best_exe_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let win64 = dir.join("KakuAncientSeal/Binaries/Win64");
+        std::fs::create_dir_all(&win64).unwrap();
+        std::fs::write(dir.join("EasyAntiCheat_EOS_Setup.exe"), vec![0u8; 4096]).unwrap();
+        std::fs::write(dir.join("UnityCrashHandler64.exe"), vec![0u8; 4096]).unwrap();
+        std::fs::write(win64.join("KakuAncientSeal_protected.exe"), vec![0u8; 9000]).unwrap();
+        std::fs::write(
+            win64.join("KakuAncientSeal-Win64-Shipping.exe"),
+            vec![0u8; 8000],
+        )
+        .unwrap();
+
+        let chosen = best_exe(&dir, "Kaku Ancient Seal").unwrap();
+        assert_eq!(
+            chosen.file_name().unwrap().to_str(),
+            Some("KakuAncientSeal-Win64-Shipping.exe")
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -1,8 +1,8 @@
 // ============================================================================
-// ui_update.rs — fenêtre interactive de mise à jour (GTK4)
-//   Affiche les notes de version, le mode d'installation détecté, une barre de
-//   progression en temps réel (téléchargement + installation Polkit / binaire
-//   local), les commandes manuelles de secours, et relance Copy Launcher.
+// ui/update_ui.rs — fenêtre interactive de mise à jour (GTK4)
+//   Affiche les notes de version, le mode d'installation détecté (.deb, .rpm,
+//   .eopkg, pacman Arch/CachyOS ou binaire local), la progression temps réel
+//   (téléchargement + vérification SHA-256 + Polkit) et relance Copy Launcher.
 // ============================================================================
 
 use std::cell::{Cell, RefCell};
@@ -26,12 +26,14 @@ fn copy_text_to_clipboard(text: &str) -> bool {
     true
 }
 
-/// Ouvre la fenêtre modale interactive de mise à jour pour `u`.
 pub fn show_update_popup(parent: &ApplicationWindow, u: &Update) {
     let mode = update::detect_install_mode();
 
     let win = Window::builder()
-        .title(format!("Mise à jour disponible — Copy Launcher v{}", u.latest))
+        .title(format!(
+            "Mise à jour disponible — Copy Launcher v{}",
+            u.latest
+        ))
         .transient_for(parent)
         .modal(true)
         .default_width(640)
@@ -56,7 +58,6 @@ pub fn show_update_popup(parent: &ApplicationWindow, u: &Update) {
     content.set_margin_top(18);
     content.set_margin_bottom(18);
 
-    // En-tête + version actuelle
     let header = Label::new(Some(&format!(
         "⬆ Mise à jour disponible : Copy Launcher v{}",
         u.latest
@@ -67,7 +68,7 @@ pub fn show_update_popup(parent: &ApplicationWindow, u: &Update) {
     content.append(&header);
 
     let sub_text = match u.published_at.as_deref().and_then(|d| d.get(..10)) {
-        Some(date) => format!("Version actuelle : v{}  •  Publiée le {}", u.current, date),
+        Some(date) => format!("Version actuelle : v{}  •  Publiée le {date}", u.current),
         None => format!("Version actuelle : v{}", u.current),
     };
     let sub = Label::new(Some(&sub_text));
@@ -76,7 +77,6 @@ pub fn show_update_popup(parent: &ApplicationWindow, u: &Update) {
     sub.add_css_class("dim-label");
     content.append(&sub);
 
-    // Encadré déroulant des notes de version
     let notes_title = Label::new(Some("Notes de version :"));
     notes_title.set_xalign(0.0);
     notes_title.add_css_class("dim-label");
@@ -105,13 +105,11 @@ pub fn show_update_popup(parent: &ApplicationWindow, u: &Update) {
     notes_scroll.set_child(Some(&tv));
     content.append(&notes_scroll);
 
-    // Mode d'installation détecté
     let mode_lbl = Label::new(Some(&format!("Mode détecté : {}", mode.describe())));
     mode_lbl.set_xalign(0.0);
     mode_lbl.set_wrap(true);
     content.append(&mode_lbl);
 
-    // Zone de progression intégrée (masquée avant le clic sur Mettre à jour)
     let progress_box = GtkBox::new(Orientation::Vertical, 6);
     progress_box.set_visible(false);
 
@@ -136,7 +134,6 @@ pub fn show_update_popup(parent: &ApplicationWindow, u: &Update) {
     progress_box.append(&err_lbl);
     content.append(&progress_box);
 
-    // Expander replié par défaut : commandes manuelles & lien GitHub
     let expander = Expander::new(Some("Commandes manuelles (terminal) & lien GitHub"));
     expander.set_expanded(false);
     let manual_box = GtkBox::new(Orientation::Vertical, 8);
@@ -165,7 +162,11 @@ pub fn show_update_popup(parent: &ApplicationWindow, u: &Update) {
         copy_btn.set_valign(Align::Center);
         let cb = copy_btn.clone();
         copy_btn.connect_clicked(move |_| {
-            cb.set_label(if copy_text_to_clipboard(&cmd) { "✓ Copié" } else { "Échec" });
+            cb.set_label(if copy_text_to_clipboard(&cmd) {
+                "✓ Copié"
+            } else {
+                "Échec"
+            });
         });
 
         line.append(&cmd_lbl);
@@ -177,7 +178,6 @@ pub fn show_update_popup(parent: &ApplicationWindow, u: &Update) {
     expander.set_child(Some(&manual_box));
     content.append(&expander);
 
-    // Boutons d'action (« Plus tard » et « ⬇ Mettre à jour et relancer »)
     let actions = GtkBox::new(Orientation::Horizontal, 10);
     actions.set_halign(Align::End);
     actions.set_margin_top(4);
@@ -193,14 +193,9 @@ pub fn show_update_popup(parent: &ApplicationWindow, u: &Update) {
 
     update_btn.connect_clicked({
         let u_owned = u.clone();
-        let mode_owned = mode.clone();
-        let (busy_c, later_c, update_c) = (busy.clone(), later_btn.clone(), update_btn.clone());
-        let (pbox_c, stage_c, pb_c, err_c) = (
-            progress_box.clone(),
-            stage_lbl.clone(),
-            pb.clone(),
-            err_lbl.clone(),
-        );
+        let mode_owned = mode;
+        let (busy_c, later_c, update_c) = (busy, later_btn.clone(), update_btn.clone());
+        let (pbox_c, stage_c, pb_c, err_c) = (progress_box, stage_lbl, pb, err_lbl);
         let win_c = win.clone();
         let app_opt = parent.application();
 
@@ -229,7 +224,11 @@ pub fn show_update_popup(parent: &ApplicationWindow, u: &Update) {
                 loop {
                     let msg = rx.borrow_mut().try_recv();
                     match msg {
-                        Ok(UpdateEvent::Progress { stage, fraction, detail }) => {
+                        Ok(UpdateEvent::Progress {
+                            stage,
+                            fraction,
+                            detail,
+                        }) => {
                             got_event = true;
                             stage2.set_label(&stage);
                             pb2.set_text(Some(&detail));
@@ -251,14 +250,17 @@ pub fn show_update_popup(parent: &ApplicationWindow, u: &Update) {
                             match update::spawn_relaunch() {
                                 Ok(()) => {
                                     let (w_close, app_quit) = (win2.clone(), app2.clone());
-                                    gtk4::glib::timeout_add_local(Duration::from_millis(400), move || {
-                                        w_close.close();
-                                        match app_quit.as_ref() {
-                                            Some(app) => app.quit(),
-                                            None => std::process::exit(0),
-                                        }
-                                        gtk4::glib::ControlFlow::Break
-                                    });
+                                    gtk4::glib::timeout_add_local(
+                                        Duration::from_millis(400),
+                                        move || {
+                                            w_close.close();
+                                            match app_quit.as_ref() {
+                                                Some(app) => app.quit(),
+                                                None => std::process::exit(0),
+                                            }
+                                            gtk4::glib::ControlFlow::Break
+                                        },
+                                    );
                                 }
                                 Err(relaunch_err) => {
                                     err2.set_label(&format!(
@@ -289,7 +291,9 @@ pub fn show_update_popup(parent: &ApplicationWindow, u: &Update) {
                             busy2.set(false);
                             pulsing.set(false);
                             stage2.set_label("Mise à jour interrompue");
-                            err2.set_label("⚠ Le processus de mise à jour s'est arrêté de façon inattendue.");
+                            err2.set_label(
+                                "⚠ Le processus de mise à jour s'est arrêté de façon inattendue.",
+                            );
                             err2.set_visible(true);
                             later2.set_sensitive(true);
                             update2.set_label("↻ Réessayer");
@@ -314,8 +318,6 @@ pub fn show_update_popup(parent: &ApplicationWindow, u: &Update) {
     win.present();
 }
 
-/// Déclenche une vérification manuelle de mise à jour en arrière-plan depuis la
-/// barre supérieure : affiche un message si déjà à jour, ou ouvre `show_update_popup`.
 pub fn check_and_prompt_manual(parent: &ApplicationWindow, status: &Label) {
     status.set_label("Vérification des mises à jour sur GitHub…");
     let (tx, rx) = mpsc::channel::<Result<Option<Update>, String>>();
@@ -325,24 +327,29 @@ pub fn check_and_prompt_manual(parent: &ApplicationWindow, status: &Label) {
 
     let rx = Rc::new(RefCell::new(rx));
     let (win, st) = (parent.clone(), status.clone());
-    gtk4::glib::timeout_add_local(Duration::from_millis(120), move || match rx.borrow_mut().try_recv() {
-        Ok(Ok(Some(u))) => {
-            st.set_label(&format!(
-                "Nouvelle version v{} disponible (actuelle : v{}).",
-                u.latest, u.current
-            ));
-            show_update_popup(&win, &u);
-            gtk4::glib::ControlFlow::Break
+    gtk4::glib::timeout_add_local(Duration::from_millis(120), move || {
+        match rx.borrow_mut().try_recv() {
+            Ok(Ok(Some(u))) => {
+                st.set_label(&format!(
+                    "Nouvelle version v{} disponible (actuelle : v{}).",
+                    u.latest, u.current
+                ));
+                show_update_popup(&win, &u);
+                gtk4::glib::ControlFlow::Break
+            }
+            Ok(Ok(None)) => {
+                st.set_label(&format!(
+                    "Copy Launcher v{} est déjà à jour ✓",
+                    crate::config::VERSION
+                ));
+                gtk4::glib::ControlFlow::Break
+            }
+            Ok(Err(e)) => {
+                st.set_label(&format!("Vérification de mise à jour impossible : {e}"));
+                gtk4::glib::ControlFlow::Break
+            }
+            Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
+            Err(TryRecvError::Disconnected) => gtk4::glib::ControlFlow::Break,
         }
-        Ok(Ok(None)) => {
-            st.set_label(&format!("Copy Launcher v{} est déjà à jour ✓", crate::config::VERSION));
-            gtk4::glib::ControlFlow::Break
-        }
-        Ok(Err(e)) => {
-            st.set_label(&format!("Vérification de mise à jour impossible : {e}"));
-            gtk4::glib::ControlFlow::Break
-        }
-        Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
-        Err(TryRecvError::Disconnected) => gtk4::glib::ControlFlow::Break,
     });
 }

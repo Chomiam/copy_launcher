@@ -1,7 +1,7 @@
 // ============================================================================
-// ui_metadata.rs — widgets GTK4 pour les jaquettes et métadonnées des jeux
-//   Vignette 92x43 dans la liste, sous-titre synthétique, fenêtre détaillée
-//   « ℹ Infos — <nom> » et récupération asynchrone non bloquante.
+// ui/metadata_win.rs — vignettes cachées en mémoire, récupération asynchrone
+//   dédupliquée et fiche détaillée « ℹ Infos » (synopsis FR, temps de jeu,
+//   espace disque du préfixe isolé et réinitialisation rapide du préfixe).
 // ============================================================================
 
 use std::cell::RefCell;
@@ -16,7 +16,8 @@ use gtk4::{
     ScrolledWindow, Separator, Window,
 };
 
-use crate::config::{AppRoot, Game};
+use super::tex_cache::{invalidate_textures, load_scaled_texture};
+use crate::config::{self, AppRoot, Game};
 use crate::metadata::{self, GameMetadata};
 
 thread_local! {
@@ -24,9 +25,9 @@ thread_local! {
     static POSTER_TRIED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
-/// Vignette fixe `116x54` (ratio exact `460:215` des bannières Steam) affichant
-/// `<root>/metadata/<key>.jpg` sans distorsion, ou un placeholder discret.
+/// Vignette fixe `116×54` (ratio `460:215` des bannières Steam) utilisant `tex_cache`.
 pub fn cover_widget(root: &AppRoot, exe: &Path) -> GtkBox {
+    let _ = metadata::seed_covers_from_local_steam_cache(root, exe);
     build_cover_box(root, exe, 116, 54, 22)
 }
 
@@ -45,11 +46,13 @@ fn populate_cover_box(outer: &GtkBox, root: &AppRoot, exe: &Path, w: i32, h: i32
     while let Some(child) = outer.first_child() {
         outer.remove(&child);
     }
-    let img_path = metadata::cover_path(root, exe);
-    if img_path.is_file()
-        && let Ok(scaled) = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(&img_path, w, h, true)
-    {
-        let tex = gtk4::gdk::Texture::for_pixbuf(&scaled);
+    let hero = metadata::hero_path(root, exe);
+    let img_path = if w >= 400 && hero.is_file() {
+        hero
+    } else {
+        metadata::cover_path(root, exe)
+    };
+    if let Some(tex) = load_scaled_texture(&img_path, w, h) {
         let pic = Picture::for_paintable(&tex);
         pic.set_content_fit(ContentFit::Contain);
         pic.set_can_shrink(false);
@@ -59,47 +62,63 @@ fn populate_cover_box(outer: &GtkBox, root: &AppRoot, exe: &Path, w: i32, h: i32
         outer.append(&pic);
         return;
     }
-    {
-        let frame = Frame::new(None);
-        frame.set_size_request(w, h);
-        let holder = GtkBox::new(Orientation::Horizontal, 0);
-        holder.set_halign(Align::Center);
-        holder.set_valign(Align::Center);
-        holder.set_hexpand(true);
-        holder.set_vexpand(true);
-        let icon = Image::from_icon_name("applications-games-symbolic");
-        icon.set_pixel_size(icon_px);
-        icon.add_css_class("dim-label");
-        holder.append(&icon);
-        frame.set_child(Some(&holder));
-        outer.append(&frame);
-    }
+
+    let frame = Frame::new(None);
+    frame.set_size_request(w, h);
+    let holder = GtkBox::new(Orientation::Horizontal, 0);
+    holder.set_halign(Align::Center);
+    holder.set_valign(Align::Center);
+    holder.set_hexpand(true);
+    holder.set_vexpand(true);
+    let icon = Image::from_icon_name("applications-games-symbolic");
+    icon.set_pixel_size(icon_px);
+    icon.add_css_class("dim-label");
+    holder.append(&icon);
+    frame.set_child(Some(&holder));
+    outer.append(&frame);
 }
 
-/// Formate une ligne synthétique du type `"Pugstorm • 2024 • Aventure, RPG, Bac à sable • Metacritic 85"`.
+/// Formate une ligne synthétique du type `"2024 • Pugstorm • Aventure, RPG • ★ 85"`.
 pub fn subtitle_summary(meta: &GameMetadata) -> Option<String> {
     let mut parts: Vec<String> = Vec::new();
-    let studios = if !meta.developers.is_empty() { &meta.developers } else { &meta.publishers };
-    let studio = studios.iter().take(2).cloned().collect::<Vec<_>>().join(", ");
-    if !studio.trim().is_empty() {
-        parts.push(studio);
-    }
     if let Some(date) = short_year_or_date(&meta.release_date) {
         parts.push(date);
     }
-    let genres: Vec<&str> = meta.genres.iter().map(String::as_str).filter(|s| !s.trim().is_empty()).take(3).collect();
+    let studios = if !meta.developers.is_empty() {
+        &meta.developers
+    } else {
+        &meta.publishers
+    };
+    let studio = studios
+        .iter()
+        .take(2)
+        .cloned()
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !studio.trim().is_empty() {
+        parts.push(studio);
+    }
+    let genres: Vec<&str> = meta
+        .genres
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .take(2)
+        .collect();
     if !genres.is_empty() {
         parts.push(genres.join(", "));
     }
     if let Some(score) = meta.metacritic {
-        parts.push(format!("Metacritic {score}"));
+        parts.push(format!("★ {score}"));
     }
     (!parts.is_empty()).then(|| parts.join(" • "))
 }
 
-fn short_year_or_date(raw: &str) -> Option<String> {
+pub fn short_year_or_date(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
-    if trimmed.is_empty() { return None; }
+    if trimmed.is_empty() {
+        return None;
+    }
     trimmed
         .split(|c: char| !c.is_ascii_digit())
         .find(|tok| tok.len() == 4 && (tok.starts_with("19") || tok.starts_with("20")))
@@ -107,20 +126,19 @@ fn short_year_or_date(raw: &str) -> Option<String> {
         .or_else(|| Some(trimmed.to_string()))
 }
 
-/// Si ni le cache JSON ni la jaquette n'existent pour `game`, lance `fetch_for_game`
-/// en arrière-plan et appelle `on_done` sur le thread GTK principal.
 pub fn ensure_game_metadata_async(
     root: AppRoot,
     game: Game,
     on_done: impl Fn(Result<GameMetadata, String>) + 'static,
 ) {
-    if metadata::metadata_path(&root, &game.exe).is_file() || metadata::cover_path(&root, &game.exe).is_file() {
+    if metadata::metadata_path(&root, &game.exe).is_file() {
         return;
     }
     let key = root.resolve_game_key(&game.exe);
     if IN_FLIGHT.with(|set| !set.borrow_mut().insert(key.clone())) {
         return;
     }
+    let meta_dir = metadata::metadata_dir(&root);
     let (tx, rx) = std::sync::mpsc::channel::<Result<GameMetadata, String>>();
     std::thread::spawn(move || {
         let _ = tx.send(metadata::fetch_for_game(&root, &game).map_err(|e| format!("{e:#}")));
@@ -130,21 +148,26 @@ pub fn ensure_game_metadata_async(
         use std::sync::mpsc::TryRecvError;
         match rx.borrow_mut().try_recv() {
             Ok(res) => {
-                IN_FLIGHT.with(|set| { set.borrow_mut().remove(&key); });
+                IN_FLIGHT.with(|set| {
+                    set.borrow_mut().remove(&key);
+                });
+                if res.is_ok() {
+                    invalidate_textures(Some(&meta_dir));
+                }
                 on_done(res);
                 gtk4::glib::ControlFlow::Break
             }
             Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
             Err(TryRecvError::Disconnected) => {
-                IN_FLIGHT.with(|set| { set.borrow_mut().remove(&key); });
+                IN_FLIGHT.with(|set| {
+                    set.borrow_mut().remove(&key);
+                });
                 gtk4::glib::ControlFlow::Break
             }
         }
     });
 }
 
-/// Récupère en arrière-plan (au plus une tentative par jeu et par session) l'affiche
-/// verticale `600x900` pour le mode Grille, puis invoque `on_fetched` si téléchargée.
 pub fn ensure_game_poster_async(root: AppRoot, game: Game, on_fetched: impl Fn() + 'static) {
     if metadata::poster_path(&root, &game.exe).is_file() {
         return;
@@ -153,6 +176,7 @@ pub fn ensure_game_poster_async(root: AppRoot, game: Game, on_fetched: impl Fn()
     if POSTER_TRIED.with(|set| !set.borrow_mut().insert(key)) {
         return;
     }
+    let poster_file = metadata::poster_path(&root, &game.exe);
     let (tx, rx) = std::sync::mpsc::channel::<bool>();
     std::thread::spawn(move || {
         let ok = metadata::fetch_poster_if_missing(&root, &game);
@@ -163,6 +187,7 @@ pub fn ensure_game_poster_async(root: AppRoot, game: Game, on_fetched: impl Fn()
         use std::sync::mpsc::TryRecvError;
         match rx.borrow_mut().try_recv() {
             Ok(true) => {
+                invalidate_textures(Some(&poster_file));
                 on_fetched();
                 gtk4::glib::ControlFlow::Break
             }
@@ -172,16 +197,17 @@ pub fn ensure_game_poster_async(root: AppRoot, game: Game, on_fetched: impl Fn()
     });
 }
 
-/// Ouvre une fenêtre GTK4 détaillée « ℹ Infos — <nom> » avec jaquette `320x150`,
-/// fiche complète en français et actualisation asynchrone sans blocage UI.
+/// Ouvre la fiche détaillée « ℹ Infos — <nom> » avec jaquette, synopsis FR,
+/// temps de jeu, taille disque du préfixe Proton et bouton de réinitialisation du préfixe.
 pub fn open_info_window(root: &AppRoot, game: &Game, on_refreshed: impl Fn() + 'static) {
     let win = Window::new();
     win.set_title(Some(&format!("ℹ Infos — {}", game.name)));
     win.set_modal(true);
-    win.set_default_size(680, 500);
+    win.set_default_size(700, 540);
 
-    let content = GtkBox::new(Orientation::Vertical, 12);
-    for m in [18, 18] { content.set_margin_start(m); content.set_margin_end(m); }
+    let content = GtkBox::new(Orientation::Vertical, 11);
+    content.set_margin_start(18);
+    content.set_margin_end(18);
     content.set_margin_top(16);
     content.set_margin_bottom(16);
 
@@ -193,8 +219,38 @@ pub fn open_info_window(root: &AppRoot, game: &Game, on_refreshed: impl Fn() + '
 
     let title_lbl = info_label(Some(&game.name));
     title_lbl.add_css_class("title-2");
-    let (studio_lbl, date_lbl, genres_lbl, score_lbl) = (info_label(None), info_label(None), info_label(None), info_label(None));
-    for w in [&title_lbl, &studio_lbl, &date_lbl, &genres_lbl, &score_lbl] { details_box.append(w); }
+    let studio_lbl = info_label(None);
+    let date_lbl = info_label(None);
+    let genres_lbl = info_label(None);
+    let score_lbl = info_label(None);
+
+    let playtime_txt = match (
+        config::format_playtime_fr(game.playtime_secs),
+        game.last_played,
+    ) {
+        (Some(pt), Some(lp)) => format!(
+            "Activité : ⏱ {pt}  •  Dernière session : {}",
+            config::format_last_played_fr(lp)
+        ),
+        (None, Some(lp)) => format!(
+            "Activité : Dernière session : {}",
+            config::format_last_played_fr(lp)
+        ),
+        _ => "Activité : Aucune session enregistrée".to_string(),
+    };
+    let activity_lbl = info_label(Some(&playtime_txt));
+    activity_lbl.add_css_class("dim-label");
+
+    for w in [
+        &title_lbl,
+        &studio_lbl,
+        &date_lbl,
+        &genres_lbl,
+        &score_lbl,
+        &activity_lbl,
+    ] {
+        details_box.append(w);
+    }
     header.append(&cover_box);
     header.append(&details_box);
     content.append(&header);
@@ -207,18 +263,78 @@ pub fn open_info_window(root: &AppRoot, game: &Game, on_refreshed: impl Fn() + '
     syn_lbl.set_yalign(0.0);
     let syn_scroll = ScrolledWindow::new();
     syn_scroll.set_vexpand(true);
-    syn_scroll.set_min_content_height(120);
+    syn_scroll.set_min_content_height(115);
     syn_scroll.set_child(Some(&syn_lbl));
     content.append(&syn_head);
     content.append(&syn_scroll);
 
+    // Carte Stockage & Préfixe isolé
+    let storage_card = GtkBox::new(Orientation::Horizontal, 10);
+    storage_card.add_css_class("deps-card");
+    let storage_col = GtkBox::new(Orientation::Vertical, 2);
+    storage_col.set_hexpand(true);
     let exe_lbl = info_label(Some(&format!("Exécutable : {}", game.exe.display())));
     exe_lbl.add_css_class("dim-label");
     exe_lbl.add_css_class("monospace");
+    let pfx_bytes = root.prefix_size_bytes(&game.exe);
+    let pfx_lbl = info_label(Some(&format!(
+        "Préfixe isolé ({}) : {}",
+        root.game_prefix(&game.exe).display(),
+        if pfx_bytes == 0 {
+            "non initialisé (0 o)".to_string()
+        } else {
+            config::format_bytes_fr(pfx_bytes)
+        }
+    )));
+    pfx_lbl.add_css_class("dim-label");
+    storage_col.append(&exe_lbl);
+    storage_col.append(&pfx_lbl);
+
+    let reset_pfx_btn = Button::with_label("🧹 Réinitialiser le préfixe");
+    reset_pfx_btn.set_valign(Align::Center);
+    reset_pfx_btn.set_sensitive(
+        pfx_bytes > 0
+            && !crate::prefix::game_process_running(&root.game_prefix(&game.exe), &game.exe),
+    );
+    reset_pfx_btn.set_tooltip_text(Some(
+        "Sauvegarde les saves détectées dans backups/ puis supprime ce préfixe Proton pour repartir à neuf",
+    ));
+    storage_card.append(&storage_col);
+    storage_card.append(&reset_pfx_btn);
+    content.append(&storage_card);
+
     let status_lbl = info_label(None);
     status_lbl.add_css_class("dim-label");
-    content.append(&exe_lbl);
     content.append(&status_lbl);
+
+    reset_pfx_btn.connect_clicked({
+        let r_c = root.clone();
+        let g_c = game.clone();
+        let pl = pfx_lbl.clone();
+        let sl = status_lbl.clone();
+        move |btn| {
+            btn.set_sensitive(false);
+            match r_c.backup_and_reset_prefix(&g_c) {
+                Ok(Some(bdir)) => {
+                    pl.set_label("Préfixe isolé : réinitialisé (0 o)");
+                    sl.set_label(&format!(
+                        "✓ Préfixe nettoyé (sauvegardes copiées dans {}).",
+                        bdir.display()
+                    ));
+                }
+                Ok(None) => {
+                    pl.set_label("Préfixe isolé : réinitialisé (0 o)");
+                    sl.set_label(
+                        "✓ Préfixe nettoyé — il sera recréé proprement au prochain lancement.",
+                    );
+                }
+                Err(e) => {
+                    btn.set_sensitive(true);
+                    sl.set_label(&format!("⚠ Échec du nettoyage : {e:#}"));
+                }
+            }
+        }
+    });
 
     let actions = GtkBox::new(Orientation::Horizontal, 8);
     let refresh_btn = Button::with_label("🔄 Actualiser les métadonnées");
@@ -232,7 +348,7 @@ pub fn open_info_window(root: &AppRoot, game: &Game, on_refreshed: impl Fn() + '
     content.append(&actions);
 
     let apply_meta = {
-        let (cover_box, root_c, exe_c) = (cover_box.clone(), root.clone(), game.exe.clone());
+        let (cover_box, root_c, exe_c) = (cover_box, root.clone(), game.exe.clone());
         let (st, dt, gn, sc, sy) = (studio_lbl, date_lbl, genres_lbl, score_lbl, syn_lbl);
         Rc::new(move |meta: Option<&GameMetadata>| {
             populate_cover_box(&cover_box, &root_c, &exe_c, 320, 150, 48);
@@ -241,26 +357,42 @@ pub fn open_info_window(root: &AppRoot, game: &Game, on_refreshed: impl Fn() + '
     };
     apply_meta(metadata::load_cached(root, &game.exe).as_ref());
 
-    close_btn.connect_clicked({ let w = win.clone(); move |_| w.close() });
+    close_btn.connect_clicked({
+        let w = win.clone();
+        move |_| w.close()
+    });
     let on_refreshed = Rc::new(on_refreshed);
     refresh_btn.connect_clicked({
-        let (root_c, game_c, btn, st, apply, on_ref) = (root.clone(), game.clone(), refresh_btn.clone(), status_lbl, apply_meta, on_refreshed);
+        let (root_c, game_c, btn, st, apply, on_ref) = (
+            root.clone(),
+            game.clone(),
+            refresh_btn.clone(),
+            status_lbl,
+            apply_meta,
+            on_refreshed,
+        );
         move |_| {
             btn.set_sensitive(false);
-            st.set_label("Récupération des métadonnées et de la jaquette en cours…");
+            st.set_label("Récupération des métadonnées et des jaquettes en cours…");
+            let meta_dir = metadata::metadata_dir(&root_c);
             let (tx, rx) = std::sync::mpsc::channel::<Result<GameMetadata, String>>();
             let (r_t, g_t) = (root_c.clone(), game_c.clone());
             std::thread::spawn(move || {
                 let _ = tx.send(metadata::fetch_for_game(&r_t, &g_t).map_err(|e| format!("{e:#}")));
             });
             let rx = Rc::new(RefCell::new(rx));
-            let (btn2, st2, apply2, on_ref2) = (btn.clone(), st.clone(), apply.clone(), on_ref.clone());
+            let (btn2, st2, apply2, on_ref2) =
+                (btn.clone(), st.clone(), apply.clone(), on_ref.clone());
             gtk4::glib::timeout_add_local(Duration::from_millis(200), move || {
                 use std::sync::mpsc::TryRecvError;
                 match rx.borrow_mut().try_recv() {
                     Ok(Ok(meta)) => {
+                        invalidate_textures(Some(&meta_dir));
                         apply2(Some(&meta));
-                        st2.set_label(&format!("Métadonnées mises à jour (source : {}).", meta.source));
+                        st2.set_label(&format!(
+                            "Métadonnées mises à jour (source : {}).",
+                            meta.source
+                        ));
                         btn2.set_sensitive(true);
                         on_ref2();
                         gtk4::glib::ControlFlow::Break
@@ -292,25 +424,64 @@ fn info_label(text: Option<&str>) -> Label {
     l
 }
 
-fn fill_info_labels(meta: Option<&GameMetadata>, studio: &Label, date: &Label, genres: &Label, score: &Label, syn: &Label) {
+fn fill_info_labels(
+    meta: Option<&GameMetadata>,
+    studio: &Label,
+    date: &Label,
+    genres: &Label,
+    score: &Label,
+    syn: &Label,
+) {
     let Some(m) = meta else {
         studio.set_label("Studio / Éditeur : —");
         date.set_label("Date de sortie : —");
         genres.set_label("Genres : —");
         score.set_label("Source : non récupérée");
-        syn.set_label("Aucune métadonnée en cache pour ce jeu.\nClique sur « 🔄 Actualiser les métadonnées » pour interroger Steam / GOG.");
+        syn.set_label(
+            "Aucune métadonnée en cache pour ce jeu.\nClique sur « 🔄 Actualiser les métadonnées » pour interroger Steam / GOG.",
+        );
         return;
     };
-    let devs = if m.developers.is_empty() { "—".to_string() } else { m.developers.join(", ") };
+    let devs = if m.developers.is_empty() {
+        "—".to_string()
+    } else {
+        m.developers.join(", ")
+    };
     let pubs = m.publishers.join(", ");
-    studio.set_label(&if pubs.is_empty() || pubs == devs { format!("Studio : {devs}") } else { format!("Studio : {devs}  •  Éditeur : {pubs}") });
-    date.set_label(&format!("Date de sortie : {}", if m.release_date.trim().is_empty() { "—" } else { m.release_date.trim() }));
-    genres.set_label(&format!("Genres : {}", if m.genres.is_empty() { "—".into() } else { m.genres.join(", ") }));
+    studio.set_label(&if pubs.is_empty() || pubs == devs {
+        format!("Studio : {devs}")
+    } else {
+        format!("Studio : {devs}  •  Éditeur : {pubs}")
+    });
+    date.set_label(&format!(
+        "Date de sortie : {}",
+        if m.release_date.trim().is_empty() {
+            "—"
+        } else {
+            m.release_date.trim()
+        }
+    ));
+    genres.set_label(&format!(
+        "Genres : {}",
+        if m.genres.is_empty() {
+            "—".into()
+        } else {
+            m.genres.join(", ")
+        }
+    ));
     let mut src = vec![format!("Source : {}", m.source)];
-    if let Some(id) = m.steam_appid.as_deref() { src.push(format!("AppID {id}")); }
-    if let Some(sc) = m.metacritic { src.push(format!("Metacritic : {sc}/100")); }
+    if let Some(id) = m.steam_appid.as_deref() {
+        src.push(format!("AppID {id}"));
+    }
+    if let Some(sc) = m.metacritic {
+        src.push(format!("Metacritic : {sc}/100"));
+    }
     score.set_label(&src.join("  •  "));
-    syn.set_label(if m.short_description.trim().is_empty() { "(Aucun synopsis en français disponible sur cette fiche.)" } else { &m.short_description });
+    syn.set_label(if m.short_description.trim().is_empty() {
+        "(Aucun synopsis en français disponible sur cette fiche.)"
+    } else {
+        &m.short_description
+    });
 }
 
 #[cfg(test)]
@@ -318,13 +489,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formats_subtitle_summary_omitting_empty_fields() {
+    fn formats_subtitle_summary_with_year_first() {
         let meta = GameMetadata {
-            source: "Steam".into(), developers: vec!["Pugstorm".into()],
+            source: "Steam".into(),
+            developers: vec!["Pugstorm".into()],
             genres: vec!["Aventure".into(), "RPG".into(), "Bac à sable".into()],
-            release_date: "27 août 2024".into(), metacritic: Some(85), ..Default::default()
+            release_date: "27 août 2024".into(),
+            metacritic: Some(85),
+            ..Default::default()
         };
-        assert_eq!(subtitle_summary(&meta).as_deref(), Some("Pugstorm • 2024 • Aventure, RPG, Bac à sable • Metacritic 85"));
+        assert_eq!(
+            subtitle_summary(&meta).as_deref(),
+            Some("2024 • Pugstorm • Aventure, RPG • ★ 85")
+        );
         assert_eq!(subtitle_summary(&GameMetadata::default()), None);
     }
 }

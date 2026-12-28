@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag Git à publier (ex: v1.1.17 — laisser vide pour utiliser v<version Cargo.toml>)"
+        description: "Tag Git à publier (ex: v1.2.0 — laisser vide pour utiliser v<version Cargo.toml>)"
         required: false
         type: string
 
@@ -93,16 +93,21 @@ jobs:
             libgtk-4-dev \
             pkg-config \
             rpm \
-            unzip
+            unzip \
+            xz-utils
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Run unit tests
-        run: cargo test --locked
+      - name: Run static analysis & unit tests
+        run: |
+          cargo clippy --all-targets --locked -- -D warnings
+          cargo test --locked
 
       - name: Build release binary
         run: cargo build --release --locked
@@ -124,7 +129,8 @@ jobs:
           mkdir -p "${PORTABLE_DIR}/bin" \
                    "${PORTABLE_DIR}/prefixes" \
                    "${PORTABLE_DIR}/trainers" \
-                   "${PORTABLE_DIR}/wemod"
+                   "${PORTABLE_DIR}/wemod" \
+                   "${PORTABLE_DIR}/metadata"
           install -m 0755 target/release/copy_launcher "${PORTABLE_DIR}/bin/copy_launcher"
           printf '{"games": []}\n' > "${PORTABLE_DIR}/games.json"
           cat > "${PORTABLE_DIR}/LISEZMO.txt" <<EOF
@@ -135,26 +141,20 @@ jobs:
             games.json             liste persistée des jeux ajoutés
             prefixes/              un préfixe Proton/Wine indépendant par jeu
             trainers/              trainers FLiNG téléchargés automatiquement
-            wemod/                 installation de WeMod à la demande (bouton « WeMod »)
-            logs/                  créé au lancement : un journal de lancement par jeu
+            metadata/              jaquettes 2:3, bannières et fiches françaises en cache
+            wemod/                 installation de WeMod/Wand à la demande
+            logs/                  un journal de lancement par jeu
 
           Utilisation :
             ./bin/copy_launcher                       ouvre l'interface GTK4
             ./bin/copy_launcher <jeu.exe>             lance un jeu avec son préfixe dédié
             ./bin/copy_launcher --check-deps          vérifie les dépendances système
-            ./bin/copy_launcher --install-deps        installe les dépendances manquantes
+            ./bin/copy_launcher --install-deps        installe les dépendances runtime manquantes
+            ./bin/copy_launcher --scan                liste les jeux Steam/Heroic/Lutris/Bottles/Faugus
             ./bin/copy_launcher --data-root           affiche le dossier de données courant
             ./bin/copy_launcher --move-data-root <d>  déplace les données vers un autre dossier
             ./bin/copy_launcher --check-update        vérifie s'il existe une nouvelle version
-
-          Dossier de données :
-            Ce dossier portable (games.json et prefixes/ présents à côté de bin/) est
-            utilisé automatiquement en priorité. À défaut : ~/.copy_launcher.
-            COPY_LAUNCHER_HOME=<chemin> force l'emplacement du dossier de données.
-            La session WeMod (~/.config/copy_launcher/wemod_login) est partagée entre
-            toutes les installations.
           EOF
-          # Retire l'indentation de 10 espaces du heredoc dans LISEZMO.txt
           python3 -c '
           import pathlib
           p = pathlib.Path("'"${PORTABLE_DIR}"'/LISEZMO.txt")
@@ -168,22 +168,27 @@ jobs:
           dpkg-deb --info "dist/copy_launcher_${VERSION}-1_amd64.deb"
           unzip -t "dist/copy_launcher-${VERSION}-1-1-x86_64.eopkg"
           rpm -qip "dist/copy_launcher-${VERSION}-1.x86_64.rpm"
-          tar -tzf "dist/copy_launcher-${VERSION}-dist.tar.gz" | grep -q "^cl_dist_${VERSION}/bin/copy_launcher$"
+          tar -tJf "dist/copy_launcher-${VERSION}-1-x86_64.pkg.tar.xz" > /tmp/arch_pkg_files.txt
+          grep -q "^usr/bin/copy_launcher$" /tmp/arch_pkg_files.txt
+          tar -tzf "dist/copy_launcher-${VERSION}-dist.tar.gz" > /tmp/portable_files.txt
+          grep -q "^cl_dist_${VERSION}/bin/copy_launcher$" /tmp/portable_files.txt
           test -x "dist/copy_launcher-${VERSION}-x86_64"
 
-          # 4. Empreintes SHA-256 de tous les artefacts publiés
+          # 4. Empreintes SHA-256 obligatoires vérifiées par l'auto-updater
           (
             cd dist
             sha256sum \
-              "copy_launcher-${VERSION}-1-1-x86_64.eopkg" \
+              "copy_launcher-${VERSION}-1-x86_64.pkg.tar.xz" \
               "copy_launcher_${VERSION}-1_amd64.deb" \
               "copy_launcher-${VERSION}-1.x86_64.rpm" \
+              "copy_launcher-${VERSION}-1-1-x86_64.eopkg" \
               "copy_launcher-${VERSION}-dist.tar.gz" \
               "copy_launcher-${VERSION}-x86_64" \
               > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
-          # 5. Génération explicite des notes de release (commits depuis le tag précédent + liste des paquets)
+
+          # 5. Notes de release automatiques
           PREV_TAG="$(git describe --tags --abbrev=0 "${GITHUB_SHA}^" 2>/dev/null || true)"
           {
             echo "## Mises à jour (${VERSION})"
@@ -195,13 +200,14 @@ jobs:
             fi
             echo ""
             echo ""
-            echo "## Paquets (${VERSION})"
+            echo "## Paquets officiels (${VERSION})"
             echo ""
-            echo "- \`copy_launcher-${VERSION}-1-1-x86_64.eopkg\` (Solus)"
+            echo "- \`copy_launcher-${VERSION}-1-x86_64.pkg.tar.xz\` (Arch Linux / CachyOS / Manjaro / EndeavourOS)"
             echo "- \`copy_launcher_${VERSION}-1_amd64.deb\` (Debian / Ubuntu / Mint / Zorin)"
             echo "- \`copy_launcher-${VERSION}-1.x86_64.rpm\` (Fedora / RHEL / openSUSE / Bazzite)"
+            echo "- \`copy_launcher-${VERSION}-1-1-x86_64.eopkg\` (Solus)"
             echo "- \`copy_launcher-${VERSION}-dist.tar.gz\` (distribution portable)"
-            echo "- \`copy_launcher-${VERSION}-x86_64\` (binaire brut x86_64)"
+            echo "- \`copy_launcher-${VERSION}-x86_64\` (binaire autonome x86_64)"
             echo "- \`SHA256SUMS\` (empreintes SHA-256 vérifiées par l'auto-updater)"
           } > dist/RELEASE_NOTES.md
           ls -lh dist/
@@ -216,9 +222,10 @@ jobs:
           body_path: dist/RELEASE_NOTES.md
           fail_on_unmatched_files: true
           files: |
-            dist/copy_launcher-${{ steps.meta.outputs.version }}-1-1-x86_64.eopkg
+            dist/copy_launcher-${{ steps.meta.outputs.version }}-1-x86_64.pkg.tar.xz
             dist/copy_launcher_${{ steps.meta.outputs.version }}-1_amd64.deb
             dist/copy_launcher-${{ steps.meta.outputs.version }}-1.x86_64.rpm
+            dist/copy_launcher-${{ steps.meta.outputs.version }}-1-1-x86_64.eopkg
             dist/copy_launcher-${{ steps.meta.outputs.version }}-dist.tar.gz
             dist/copy_launcher-${{ steps.meta.outputs.version }}-x86_64
             dist/SHA256SUMS
