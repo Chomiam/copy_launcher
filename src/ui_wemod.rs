@@ -154,8 +154,8 @@ flowbox.games-grid {
 flowbox.games-grid > flowboxchild {
     background-color: transparent;
     border: none;
-    padding: 6px;
-    border-radius: 18px;
+    padding: 4px;
+    border-radius: 14px;
 }
 
 flowbox.games-grid > flowboxchild:selected,
@@ -167,8 +167,8 @@ flowbox.games-grid > flowboxchild:focus {
 .grid-card {
     background-color: alpha(currentColor, 0.048);
     border: 1px solid alpha(currentColor, 0.12);
-    border-radius: 16px;
-    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+    border-radius: 13px;
+    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.12);
     transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
 }
 
@@ -190,18 +190,18 @@ flowbox.games-grid > flowboxchild:focus {
 }
 
 .grid-poster-wrap {
-    border-top-left-radius: 15px;
-    border-top-right-radius: 15px;
+    border-top-left-radius: 12px;
+    border-top-right-radius: 12px;
     background-color: rgba(0, 0, 0, 0.18);
 }
 
 .grid-card-title {
-    font-size: 1.02em;
+    font-size: 0.93em;
     font-weight: 800;
 }
 
 .grid-card-sub {
-    font-size: 0.80em;
+    font-size: 0.75em;
     opacity: 0.68;
 }
 
@@ -209,10 +209,10 @@ flowbox.games-grid > flowboxchild:focus {
     background-image: linear-gradient(135deg, #2ec27e 0%, #1f965c 100%);
     color: #ffffff;
     border-radius: 999px;
-    padding: 3px 9px;
-    font-size: 0.74em;
+    padding: 2px 7px;
+    font-size: 0.68em;
     font-weight: 800;
-    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.38);
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.38);
 }
 
 .poster-badge-trainer {
@@ -220,10 +220,10 @@ flowbox.games-grid > flowboxchild:focus {
     color: #f6f8fa;
     border: 1px solid rgba(255, 255, 255, 0.18);
     border-radius: 999px;
-    padding: 3px 8px;
-    font-size: 0.73em;
+    padding: 2px 6px;
+    font-size: 0.67em;
     font-weight: 700;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);
 }
 
 .poster-badge-score-gold {
@@ -231,10 +231,10 @@ flowbox.games-grid > flowboxchild:focus {
     color: #57e389;
     border: 1px solid rgba(87, 227, 137, 0.45);
     border-radius: 999px;
-    padding: 3px 8px;
-    font-size: 0.75em;
+    padding: 2px 6px;
+    font-size: 0.69em;
     font-weight: 800;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);
 }
 
 .poster-badge-score-mid {
@@ -242,10 +242,10 @@ flowbox.games-grid > flowboxchild:focus {
     color: #f8e45c;
     border: 1px solid rgba(248, 228, 92, 0.40);
     border-radius: 999px;
-    padding: 3px 8px;
-    font-size: 0.75em;
+    padding: 2px 6px;
+    font-size: 0.69em;
     font-weight: 800;
-    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+    box-shadow: 0 2px 5px rgba(0, 0, 0, 0.35);
 }
 
 .monogram-grad-0 { background-image: linear-gradient(145deg, #1e3c72 0%, #2a5298 100%); }
@@ -257,14 +257,14 @@ flowbox.games-grid > flowboxchild:focus {
 
 .monogram-letters {
     color: rgba(255, 255, 255, 0.92);
-    font-size: 2.6em;
+    font-size: 2.0em;
     font-weight: 900;
-    letter-spacing: 2px;
+    letter-spacing: 1.5px;
 }
 
 .monogram-caption {
-    color: rgba(255, 255, 255, 0.72);
-    font-size: 0.84em;
+    color: rgba(255, 255, 255, 0.75);
+    font-size: 0.78em;
     font-weight: 600;
 }
 
@@ -274,9 +274,10 @@ button.grid-btn-play-green {
     background-color: #26a269;
     color: #ffffff;
     border: 1px solid #1a7f4f;
-    border-radius: 10px;
-    padding: 7px 10px;
-    box-shadow: 0 2px 6px rgba(38, 162, 105, 0.30);
+    border-radius: 8px;
+    padding: 4px 7px;
+    min-height: 24px;
+    box-shadow: 0 2px 5px rgba(38, 162, 105, 0.28);
 }
 
 button.grid-btn-play-green image,
@@ -295,9 +296,10 @@ button.grid-btn-wemod-blue {
     background-color: #1c71d8;
     color: #ffffff;
     border: 1px solid #15539e;
-    border-radius: 10px;
-    padding: 7px 10px;
-    box-shadow: 0 2px 6px rgba(28, 113, 216, 0.30);
+    border-radius: 8px;
+    padding: 4px 7px;
+    min-height: 24px;
+    box-shadow: 0 2px 5px rgba(28, 113, 216, 0.28);
 }
 
 button.grid-btn-wemod-blue image,
@@ -316,9 +318,10 @@ button.grid-btn-stop-red {
     background-color: #c01c28;
     color: #ffffff;
     border: 1px solid #961016;
-    border-radius: 10px;
-    padding: 7px 10px;
-    box-shadow: 0 2px 6px rgba(192, 28, 40, 0.30);
+    border-radius: 8px;
+    padding: 4px 7px;
+    min-height: 24px;
+    box-shadow: 0 2px 5px rgba(192, 28, 40, 0.28);
 }
 
 button.grid-btn-stop-red image,
@@ -332,8 +335,9 @@ button.grid-btn-stop-red:hover {
 }
 
 menubutton.grid-btn-chevron > button {
-    border-radius: 10px;
-    padding: 7px 9px;
+    border-radius: 8px;
+    padding: 4px 6px;
+    min-height: 24px;
     background-color: alpha(currentColor, 0.06);
     border: 1px solid alpha(currentColor, 0.14);
 }

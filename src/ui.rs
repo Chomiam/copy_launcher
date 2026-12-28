@@ -220,16 +220,18 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     let flowbox = FlowBox::new();
     flowbox.set_selection_mode(gtk4::SelectionMode::None);
     flowbox.set_homogeneous(false);
-    flowbox.set_min_children_per_line(2);
-    flowbox.set_max_children_per_line(10);
-    flowbox.set_column_spacing(10);
-    flowbox.set_row_spacing(12);
+    flowbox.set_min_children_per_line(1);
+    flowbox.set_max_children_per_line(12);
+    flowbox.set_column_spacing(8);
+    flowbox.set_row_spacing(10);
+    flowbox.set_halign(gtk4::Align::Start);
     flowbox.set_valign(gtk4::Align::Start);
     flowbox.set_margin_top(4);
     flowbox.set_margin_bottom(8);
     flowbox.add_css_class("games-grid");
 
     let grid_scroll = ScrolledWindow::default();
+    grid_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
     grid_scroll.set_vexpand(true);
     grid_scroll.set_child(Some(&flowbox));
 

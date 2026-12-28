@@ -18,8 +18,8 @@ use gtk4::{
 use crate::config::{AppRoot, Game};
 use crate::metadata::{self, GameMetadata};
 
-const POSTER_W: i32 = 212;
-const POSTER_H: i32 = 296;
+const POSTER_W: i32 = 156;
+const POSTER_H: i32 = 216;
 
 pub struct GridCardActions {
     pub on_launch: Box<dyn Fn(Option<PathBuf>, Option<PathBuf>)>,
@@ -112,6 +112,10 @@ fn short_card_subtitle(meta: Option<&GameMetadata>, game: &Game) -> String {
 fn build_poster_visual(root: &AppRoot, game: &Game) -> GtkBox {
     let wrap = GtkBox::new(Orientation::Vertical, 0);
     wrap.set_size_request(POSTER_W, POSTER_H);
+    wrap.set_halign(Align::Start);
+    wrap.set_valign(Align::Start);
+    wrap.set_hexpand(false);
+    wrap.set_vexpand(false);
     wrap.set_overflow(Overflow::Hidden);
     wrap.add_css_class("grid-poster-wrap");
 
@@ -130,23 +134,22 @@ fn build_poster_visual(root: &AppRoot, game: &Game) -> GtkBox {
         pic.set_content_fit(ContentFit::Cover);
         pic.set_can_shrink(true);
         pic.set_size_request(POSTER_W, POSTER_H);
-        pic.set_hexpand(true);
-        pic.set_vexpand(true);
+        pic.set_hexpand(false);
+        pic.set_vexpand(false);
         wrap.append(&pic);
     } else {
-        let mono = GtkBox::new(Orientation::Vertical, 10);
+        let mono = GtkBox::new(Orientation::Vertical, 8);
         mono.set_size_request(POSTER_W, POSTER_H);
         mono.set_valign(Align::Fill);
         mono.set_halign(Align::Fill);
-        mono.set_vexpand(true);
         mono.add_css_class(monogram_gradient_class(&game.name));
 
-        let center = GtkBox::new(Orientation::Vertical, 8);
+        let center = GtkBox::new(Orientation::Vertical, 6);
         center.set_valign(Align::Center);
         center.set_halign(Align::Center);
         center.set_vexpand(true);
-        center.set_margin_start(14);
-        center.set_margin_end(14);
+        center.set_margin_start(10);
+        center.set_margin_end(10);
 
         let initials = Label::new(Some(&monogram_initials(&game.name)));
         initials.add_css_class("monogram-letters");
@@ -154,7 +157,7 @@ fn build_poster_visual(root: &AppRoot, game: &Game) -> GtkBox {
         let cap = Label::new(Some(&game.name));
         cap.set_wrap(true);
         cap.set_justify(gtk4::Justification::Center);
-        cap.set_max_width_chars(18);
+        cap.set_max_width_chars(14);
         cap.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         cap.set_lines(2);
         cap.add_css_class("monogram-caption");
@@ -167,7 +170,7 @@ fn build_poster_visual(root: &AppRoot, game: &Game) -> GtkBox {
     wrap
 }
 
-/// Construit une carte complète de jeu pour la vue Grille (`FlowBox`).
+/// Construit une carte complète de jeu compacte (`156 px`) pour la vue Grille (`FlowBox`).
 pub fn build_grid_card(
     game: &Game,
     root: &AppRoot,
@@ -176,6 +179,10 @@ pub fn build_grid_card(
 ) -> GtkBox {
     let card = GtkBox::new(Orientation::Vertical, 0);
     card.set_size_request(POSTER_W, -1);
+    card.set_halign(Align::Start);
+    card.set_valign(Align::Start);
+    card.set_hexpand(false);
+    card.set_vexpand(false);
     card.add_css_class("grid-card");
     if is_running {
         card.add_css_class("grid-card-running");
@@ -223,12 +230,12 @@ pub fn build_grid_card(
     overlay.set_child(Some(&poster_box));
 
     if is_running {
-        let run_pill = Label::new(Some("● EN COURS"));
+        let run_pill = Label::new(Some("● ACTIF"));
         run_pill.add_css_class("poster-badge-running");
         run_pill.set_halign(Align::Start);
         run_pill.set_valign(Align::Start);
-        run_pill.set_margin_start(10);
-        run_pill.set_margin_top(10);
+        run_pill.set_margin_start(7);
+        run_pill.set_margin_top(7);
         run_pill.set_can_target(false);
         overlay.add_overlay(&run_pill);
     } else if !trainers.is_empty() {
@@ -236,8 +243,8 @@ pub fn build_grid_card(
         tr_pill.add_css_class("poster-badge-trainer");
         tr_pill.set_halign(Align::Start);
         tr_pill.set_valign(Align::Start);
-        tr_pill.set_margin_start(10);
-        tr_pill.set_margin_top(10);
+        tr_pill.set_margin_start(7);
+        tr_pill.set_margin_top(7);
         tr_pill.set_can_target(false);
         overlay.add_overlay(&tr_pill);
     }
@@ -251,26 +258,27 @@ pub fn build_grid_card(
         });
         sc_pill.set_halign(Align::End);
         sc_pill.set_valign(Align::Start);
-        sc_pill.set_margin_end(10);
-        sc_pill.set_margin_top(10);
+        sc_pill.set_margin_end(7);
+        sc_pill.set_margin_top(7);
         sc_pill.set_can_target(false);
         overlay.add_overlay(&sc_pill);
     }
 
     card.append(&overlay);
 
-    // ---------- Pied de carte : titre + sous-titre + 3 boutons icônes ----------
-    let footer = GtkBox::new(Orientation::Vertical, 8);
-    footer.set_margin_start(12);
-    footer.set_margin_end(12);
-    footer.set_margin_top(10);
-    footer.set_margin_bottom(12);
+    // ---------- Pied de carte compact : titre + sous-titre + 3 boutons icônes ----------
+    let footer = GtkBox::new(Orientation::Vertical, 6);
+    footer.set_margin_start(9);
+    footer.set_margin_end(9);
+    footer.set_margin_top(8);
+    footer.set_margin_bottom(9);
 
-    let text_box = GtkBox::new(Orientation::Vertical, 2);
+    let text_box = GtkBox::new(Orientation::Vertical, 1);
     let title_lbl = Label::new(Some(&game.name));
     title_lbl.set_xalign(0.0);
     title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    title_lbl.set_max_width_chars(20);
+    title_lbl.set_width_chars(14);
+    title_lbl.set_max_width_chars(15);
     title_lbl.add_css_class("grid-card-title");
     title_lbl.set_tooltip_text(Some(&game.name));
 
@@ -278,7 +286,8 @@ pub fn build_grid_card(
     let sub_lbl = Label::new(Some(&sub_str));
     sub_lbl.set_xalign(0.0);
     sub_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    sub_lbl.set_max_width_chars(24);
+    sub_lbl.set_width_chars(15);
+    sub_lbl.set_max_width_chars(17);
     sub_lbl.add_css_class("grid-card-sub");
 
     text_box.append(&title_lbl);
@@ -328,11 +337,11 @@ pub fn build_grid_card(
     };
 
     // Barre d'actions simplifiée : [ ▶ vert ] [ ⚡ bleu ] (ou [ ■ rouge ]) + [ ▾ ]
-    let btn_row = GtkBox::new(Orientation::Horizontal, 7);
+    let btn_row = GtkBox::new(Orientation::Horizontal, 5);
 
     let play_btn = Button::new();
     let play_icon = Image::from_icon_name("media-playback-start-symbolic");
-    play_icon.set_pixel_size(17);
+    play_icon.set_pixel_size(15);
     play_btn.set_child(Some(&play_icon));
     play_btn.set_hexpand(true);
     play_btn.add_css_class("grid-btn-play-green");
@@ -340,25 +349,17 @@ pub fn build_grid_card(
     play_btn.set_visible(!is_running);
 
     let wemod_btn = Button::new();
-    let wemod_inner = GtkBox::new(Orientation::Horizontal, 4);
-    wemod_inner.set_halign(Align::Center);
     let bolt_lbl = Label::new(Some("⚡"));
-    wemod_inner.append(&bolt_lbl);
-    wemod_btn.set_child(Some(&wemod_inner));
+    wemod_btn.set_child(Some(&bolt_lbl));
     wemod_btn.set_hexpand(true);
     wemod_btn.add_css_class("grid-btn-wemod-blue");
     wemod_btn.set_tooltip_text(Some(&format!("Lancer « {} » avec WeMod", game.name)));
     wemod_btn.set_visible(!is_running);
 
     let stop_btn = Button::new();
-    let stop_inner = GtkBox::new(Orientation::Horizontal, 6);
-    stop_inner.set_halign(Align::Center);
     let stop_icon = Image::from_icon_name("media-playback-stop-symbolic");
-    stop_icon.set_pixel_size(16);
-    let stop_lbl = Label::new(Some("Arrêter"));
-    stop_inner.append(&stop_icon);
-    stop_inner.append(&stop_lbl);
-    stop_btn.set_child(Some(&stop_inner));
+    stop_icon.set_pixel_size(15);
+    stop_btn.set_child(Some(&stop_icon));
     stop_btn.set_hexpand(true);
     stop_btn.add_css_class("grid-btn-stop-red");
     stop_btn.set_tooltip_text(Some(&format!("Arrêter « {} »", game.name)));
