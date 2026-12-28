@@ -81,8 +81,12 @@ pub fn fetch_for_game(root: &AppRoot, game: &Game) -> Result<GameMetadata> {
             if !download_image(primary, &cover_dst) && primary != fallback {
                 let _ = download_image(&fallback, &cover_dst);
             }
-            let poster_url = format!("{STEAM_HEADER_BASE}/{appid}/library_600x900.jpg");
-            let _ = download_image(&poster_url, &poster_path(root, &game.exe));
+            let poster_dst = poster_path(root, &game.exe);
+            let hd_poster = format!("{STEAM_HEADER_BASE}/{appid}/library_600x900_2x.jpg");
+            let sd_poster = format!("{STEAM_HEADER_BASE}/{appid}/library_600x900.jpg");
+            if !download_image(&hd_poster, &poster_dst) {
+                let _ = download_image(&sd_poster, &poster_dst);
+            }
             save_cached(root, &game.exe, &meta)?;
             return Ok(meta);
         }
@@ -110,8 +114,12 @@ pub fn fetch_poster_if_missing(root: &AppRoot, game: &Game) -> bool {
     let Some(appid) = appid else {
         return false;
     };
-    let url = format!("{STEAM_HEADER_BASE}/{appid}/library_600x900.jpg");
-    download_image(&url, &dst)
+    let hd_url = format!("{STEAM_HEADER_BASE}/{appid}/library_600x900_2x.jpg");
+    if download_image(&hd_url, &dst) {
+        return true;
+    }
+    let sd_url = format!("{STEAM_HEADER_BASE}/{appid}/library_600x900.jpg");
+    download_image(&sd_url, &dst)
 }
 
 /// Détecte l'AppID Steam exact via `steam_appid.txt`, `appmanifest_*.acf` ou recherche par titre.

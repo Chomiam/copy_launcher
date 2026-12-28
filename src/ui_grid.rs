@@ -1,9 +1,9 @@
 // ============================================================================
 // ui_grid.rs — mode Grille (« Poster Gallery ») de Copy Launcher
-//   Affiche chaque jeu sous forme d'affiche verticale 600x900 (avec repli sur
-//   header.jpg ou monogramme dégradé), badges flottants (En cours, Metacritic,
-//   Trainer FLiNG) et barre d'actions épurée (icône Play vert, icône WeMod bleu,
-//   Stop rouge si actif, et petite flèche ▾ vers toutes les options du jeu).
+//   Respecte strictement le ratio des jaquettes via `AspectFrame` (2:3 exact pour
+//   les affiches 300x450 / 600x900, et `ContentFit::Contain` sans rognage pour
+//   les bannières horizontales ou formats atypiques), supporte 3 tailles (S/M/L)
+//   et verrouille la largeur du pied de carte pour qu'elle n'étire jamais l'image.
 // ============================================================================
 
 use std::path::PathBuf;
@@ -11,15 +11,12 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, Box as GtkBox, Button, ContentFit, DropDown, GestureClick, Image, Label, MenuButton,
-    Orientation, Overflow, Overlay, Picture, Popover, Separator,
+    Align, AspectFrame, Box as GtkBox, Button, ContentFit, DropDown, GestureClick, Image, Label,
+    MenuButton, Orientation, Overflow, Overlay, Picture, Popover, Separator,
 };
 
-use crate::config::{AppRoot, Game};
+use crate::config::{AppRoot, Game, GridScale};
 use crate::metadata::{self, GameMetadata};
-
-const POSTER_W: i32 = 156;
-const POSTER_H: i32 = 216;
 
 pub struct GridCardActions {
     pub on_launch: Box<dyn Fn(Option<PathBuf>, Option<PathBuf>)>,
@@ -27,6 +24,8 @@ pub struct GridCardActions {
     pub on_stop: Box<dyn Fn()>,
     pub on_info: Rc<dyn Fn()>,
     pub on_edit: Box<dyn Fn()>,
+    pub on_open_game_dir: Box<dyn Fn()>,
+    pub on_open_prefix_dir: Box<dyn Fn()>,
     pub on_download_trainer: Box<dyn Fn(&Button)>,
     pub on_find_trainer: Box<dyn Fn()>,
     pub on_sync: Box<dyn Fn()>,
@@ -109,15 +108,22 @@ fn short_card_subtitle(meta: Option<&GameMetadata>, game: &Game) -> String {
         .unwrap_or_else(|| "Windows (.exe)".to_string())
 }
 
-fn build_poster_visual(root: &AppRoot, game: &Game) -> GtkBox {
-    let wrap = GtkBox::new(Orientation::Vertical, 0);
-    wrap.set_size_request(POSTER_W, POSTER_H);
-    wrap.set_halign(Align::Start);
-    wrap.set_valign(Align::Start);
-    wrap.set_hexpand(false);
-    wrap.set_vexpand(false);
-    wrap.set_overflow(Overflow::Hidden);
-    wrap.add_css_class("grid-poster-wrap");
+/// Construit le bloc visuel de la jaquette verrouillé au ratio exact `2:3` :
+/// - Si l'image est une affiche verticale proche de `2:3` (ex. `300x450` ou `600x900`),
+///   elle remplit 100 % du cadre sans rognage ni déformation.
+/// - Si seule une bannière horizontale (`460x215`) ou carrée est disponible,
+///   `ContentFit::Contain` préserve intégralement ses proportions sans couper le logo.
+fn build_poster_visual(root: &AppRoot, game: &Game, scale: GridScale) -> AspectFrame {
+    let w = scale.poster_width();
+    let h = scale.poster_height();
+
+    let aspect = AspectFrame::new(0.5, 0.5, 2.0 / 3.0, false);
+    aspect.set_size_request(w, h);
+    aspect.set_halign(Align::Fill);
+    aspect.set_valign(Align::Start);
+    aspect.set_overflow(Overflow::Hidden);
+    aspect.add_css_class("grid-poster-wrap");
+    aspect.set_cursor_from_name(Some("pointer"));
 
     let poster = metadata::poster_path(root, &game.exe);
     let header = metadata::cover_path(root, &game.exe);
@@ -129,60 +135,78 @@ fn build_poster_visual(root: &AppRoot, game: &Game) -> GtkBox {
         None
     };
 
-    if let Some(img_path) = chosen {
-        let pic = Picture::for_filename(&img_path);
-        pic.set_content_fit(ContentFit::Cover);
+    if let Some(img_path) = chosen
+        && let Ok(tex) = gtk4::gdk::Texture::from_filename(&img_path)
+    {
+        let tw = tex.width().max(1) as f64;
+        let th = tex.height().max(1) as f64;
+        let img_ratio = tw / th;
+        let target_ratio = 2.0 / 3.0;
+        // Tolérance de 8 % autour du ratio 2:3 ; au-delà on affiche en Contain sans couper
+        let fit = if (img_ratio - target_ratio).abs() <= 0.08 {
+            ContentFit::Cover
+        } else {
+            ContentFit::Contain
+        };
+
+        let pic = Picture::for_paintable(&tex);
         pic.set_can_shrink(true);
-        pic.set_size_request(POSTER_W, POSTER_H);
-        pic.set_hexpand(false);
-        pic.set_vexpand(false);
-        wrap.append(&pic);
-    } else {
-        let mono = GtkBox::new(Orientation::Vertical, 8);
-        mono.set_size_request(POSTER_W, POSTER_H);
-        mono.set_valign(Align::Fill);
-        mono.set_halign(Align::Fill);
-        mono.add_css_class(monogram_gradient_class(&game.name));
-
-        let center = GtkBox::new(Orientation::Vertical, 6);
-        center.set_valign(Align::Center);
-        center.set_halign(Align::Center);
-        center.set_vexpand(true);
-        center.set_margin_start(10);
-        center.set_margin_end(10);
-
-        let initials = Label::new(Some(&monogram_initials(&game.name)));
-        initials.add_css_class("monogram-letters");
-
-        let cap = Label::new(Some(&game.name));
-        cap.set_wrap(true);
-        cap.set_justify(gtk4::Justification::Center);
-        cap.set_max_width_chars(14);
-        cap.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        cap.set_lines(2);
-        cap.add_css_class("monogram-caption");
-
-        center.append(&initials);
-        center.append(&cap);
-        mono.append(&center);
-        wrap.append(&mono);
+        pic.set_content_fit(fit);
+        pic.set_size_request(w, h);
+        aspect.set_child(Some(&pic));
+        return aspect;
     }
-    wrap
+
+    let mono = GtkBox::new(Orientation::Vertical, 8);
+    mono.set_size_request(w, h);
+    mono.set_valign(Align::Fill);
+    mono.set_halign(Align::Fill);
+    mono.add_css_class(monogram_gradient_class(&game.name));
+
+    let center = GtkBox::new(Orientation::Vertical, 6);
+    center.set_valign(Align::Center);
+    center.set_halign(Align::Center);
+    center.set_vexpand(true);
+    center.set_margin_start(10);
+    center.set_margin_end(10);
+
+    let initials = Label::new(Some(&monogram_initials(&game.name)));
+    initials.add_css_class("monogram-letters");
+
+    let cap = Label::new(Some(&game.name));
+    cap.set_wrap(true);
+    cap.set_justify(gtk4::Justification::Center);
+    cap.set_width_chars(1);
+    cap.set_max_width_chars(14);
+    cap.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    cap.set_lines(2);
+    cap.add_css_class("monogram-caption");
+
+    center.append(&initials);
+    center.append(&cap);
+    mono.append(&center);
+    aspect.set_child(Some(&mono));
+    aspect
 }
 
-/// Construit une carte complète de jeu compacte (`156 px`) pour la vue Grille (`FlowBox`).
+/// Construit une carte complète de jeu pour la vue Grille (`FlowBox`),
+/// strictement bornée à `scale.poster_width()` pixels de large.
 pub fn build_grid_card(
     game: &Game,
     root: &AppRoot,
+    scale: GridScale,
     is_running: bool,
     actions: GridCardActions,
 ) -> GtkBox {
+    let card_w = scale.poster_width();
+
     let card = GtkBox::new(Orientation::Vertical, 0);
-    card.set_size_request(POSTER_W, -1);
+    card.set_size_request(card_w, -1);
     card.set_halign(Align::Start);
     card.set_valign(Align::Start);
     card.set_hexpand(false);
     card.set_vexpand(false);
+    card.set_overflow(Overflow::Hidden);
     card.add_css_class("grid-card");
     if is_running {
         card.add_css_class("grid-card-running");
@@ -205,29 +229,32 @@ pub fn build_grid_card(
 
     let trainers = crate::trainer::list_trainers(root, &game.exe);
 
-    // ---------- Affiche + badges flottants en surimpression ----------
+    // ---------- Affiche 2:3 + badges flottants en surimpression ----------
     let overlay = Overlay::new();
-    let poster_box = build_poster_visual(root, game);
+    overlay.set_size_request(card_w, scale.poster_height());
+    overlay.set_halign(Align::Start);
+
+    let poster_frame = build_poster_visual(root, game, scale);
     let tooltip = match cached_meta.as_ref() {
         Some(m) if !m.short_description.is_empty() => format!(
-            "{}\n\n{}\n\n(Cliquer sur la jaquette pour ouvrir la fiche détaillée)",
+            "{}\n\n{}\n\n💡 Cliquer sur la jaquette pour ouvrir la fiche détaillée",
             game.name, m.short_description
         ),
         _ => format!(
-            "{}\n{}\n\n(Cliquer sur la jaquette pour ouvrir la fiche détaillée)",
+            "{}\n{}\n\n💡 Cliquer sur la jaquette pour ouvrir la fiche détaillée",
             game.name,
             game.exe.display()
         ),
     };
-    poster_box.set_tooltip_text(Some(&tooltip));
+    poster_frame.set_tooltip_text(Some(&tooltip));
 
     let click = GestureClick::new();
     let on_info_click = actions.on_info.clone();
     click.connect_released(move |_, _, _, _| {
         (on_info_click)();
     });
-    poster_box.add_controller(click);
-    overlay.set_child(Some(&poster_box));
+    poster_frame.add_controller(click);
+    overlay.set_child(Some(&poster_frame));
 
     if is_running {
         let run_pill = Label::new(Some("● ACTIF"));
@@ -266,35 +293,40 @@ pub fn build_grid_card(
 
     card.append(&overlay);
 
-    // ---------- Pied de carte compact : titre + sous-titre + 3 boutons icônes ----------
+    // ---------- Pied de carte à largeur verrouillée (ne déborde jamais de card_w) ----------
     let footer = GtkBox::new(Orientation::Vertical, 6);
-    footer.set_margin_start(9);
-    footer.set_margin_end(9);
-    footer.set_margin_top(8);
-    footer.set_margin_bottom(9);
+    footer.set_margin_start(8);
+    footer.set_margin_end(8);
+    footer.set_margin_top(7);
+    footer.set_margin_bottom(8);
 
     let text_box = GtkBox::new(Orientation::Vertical, 1);
     let title_lbl = Label::new(Some(&game.name));
     title_lbl.set_xalign(0.0);
+    title_lbl.set_hexpand(true);
+    // width_chars(1) + max_width_chars(1) + hexpand + EllipsizeMode::End :
+    // occupe exactement la largeur disponible sans jamais élargir la carte !
+    title_lbl.set_width_chars(1);
+    title_lbl.set_max_width_chars(1);
     title_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    title_lbl.set_width_chars(14);
-    title_lbl.set_max_width_chars(15);
     title_lbl.add_css_class("grid-card-title");
     title_lbl.set_tooltip_text(Some(&game.name));
 
     let sub_str = short_card_subtitle(cached_meta.as_ref(), game);
     let sub_lbl = Label::new(Some(&sub_str));
     sub_lbl.set_xalign(0.0);
+    sub_lbl.set_hexpand(true);
+    sub_lbl.set_width_chars(1);
+    sub_lbl.set_max_width_chars(1);
     sub_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-    sub_lbl.set_width_chars(15);
-    sub_lbl.set_max_width_chars(17);
     sub_lbl.add_css_class("grid-card-sub");
+    sub_lbl.set_tooltip_text(Some(&sub_str));
 
     text_box.append(&title_lbl);
     text_box.append(&sub_lbl);
     footer.append(&text_box);
 
-    // Sélecteurs Proton & Trainer logés dans le menu ▾ pour garder la carte pure
+    // Sélecteurs Proton & Trainer logés dans le menu ▾
     let proton_paths = crate::prefix::list_proton();
     let mut proton_labels: Vec<String> = vec!["Proton : auto".to_string()];
     for p in &proton_paths {
@@ -345,6 +377,7 @@ pub fn build_grid_card(
     play_btn.set_child(Some(&play_icon));
     play_btn.set_hexpand(true);
     play_btn.add_css_class("grid-btn-play-green");
+    play_btn.set_cursor_from_name(Some("pointer"));
     play_btn.set_tooltip_text(Some(&format!("Lancer « {} »", game.name)));
     play_btn.set_visible(!is_running);
 
@@ -353,6 +386,7 @@ pub fn build_grid_card(
     wemod_btn.set_child(Some(&bolt_lbl));
     wemod_btn.set_hexpand(true);
     wemod_btn.add_css_class("grid-btn-wemod-blue");
+    wemod_btn.set_cursor_from_name(Some("pointer"));
     wemod_btn.set_tooltip_text(Some(&format!("Lancer « {} » avec WeMod", game.name)));
     wemod_btn.set_visible(!is_running);
 
@@ -362,13 +396,13 @@ pub fn build_grid_card(
     stop_btn.set_child(Some(&stop_icon));
     stop_btn.set_hexpand(true);
     stop_btn.add_css_class("grid-btn-stop-red");
+    stop_btn.set_cursor_from_name(Some("pointer"));
     stop_btn.set_tooltip_text(Some(&format!("Arrêter « {} »", game.name)));
     stop_btn.set_visible(is_running);
 
-    // Petite flèche ▾ pour accéder aux options et aux choix Proton / Trainer
     let opts_btn = MenuButton::builder()
         .icon_name("pan-down-symbolic")
-        .tooltip_text("Options du jeu, Proton & Trainers")
+        .tooltip_text("Options du jeu, dossiers, Proton & Trainers")
         .build();
     opts_btn.add_css_class("grid-btn-chevron");
 
@@ -397,6 +431,8 @@ pub fn build_grid_card(
 
     let info_item = Button::with_label("ℹ Fiche & Infos");
     let edit_item = Button::with_label("✏ Modifier le jeu");
+    let dir_item = Button::with_label("📂 Ouvrir le dossier du jeu");
+    let pfx_item = Button::with_label("📁 Ouvrir le préfixe Proton");
     let dl_tr_item = Button::with_label("⬇ Télécharger Trainer FLiNG");
     let find_tr_item = Button::with_label("🔎 Chercher un autre Trainer");
     let sync_item = Button::with_label("🔄 Synchro sauvegardes");
@@ -408,6 +444,8 @@ pub fn build_grid_card(
     for item in [
         &info_item,
         &edit_item,
+        &dir_item,
+        &pfx_item,
         &dl_tr_item,
         &find_tr_item,
         &sync_item,
@@ -424,7 +462,6 @@ pub fn build_grid_card(
     pop.set_child(Some(&pop_box));
     opts_btn.set_popover(Some(&pop));
 
-    // Connexion des actions
     let selected_proton = {
         let pp = proton_paths.clone();
         let pc = proton_combo.clone();
@@ -454,9 +491,7 @@ pub fn build_grid_card(
     wemod_btn.connect_clicked({
         let get_p = selected_proton;
         let on_wemod = actions.on_launch_wemod;
-        move |btn| {
-            (on_wemod)(get_p(), btn);
-        }
+        move |btn| (on_wemod)(get_p(), btn)
     });
 
     stop_btn.connect_clicked({
@@ -471,6 +506,14 @@ pub fn build_grid_card(
     edit_item.connect_clicked({
         let on_edit = actions.on_edit;
         move |_| (on_edit)()
+    });
+    dir_item.connect_clicked({
+        let on_dir = actions.on_open_game_dir;
+        move |_| (on_dir)()
+    });
+    pfx_item.connect_clicked({
+        let on_pfx = actions.on_open_prefix_dir;
+        move |_| (on_pfx)()
     });
     dl_tr_item.connect_clicked({
         let on_dl = actions.on_download_trainer;

@@ -127,8 +127,38 @@ type Rows = Rc<RefCell<Vec<GtkBox>>>;
 /// Processus lancés par jeu : clé = chemin exe, valeur = (pid jeu, pid trainer/wemod, instant de lancement).
 type Running = Rc<RefCell<HashMap<String, (u32, Option<u32>, std::time::Instant)>>>;
 
+/// Ouvre un dossier local dans le gestionnaire de fichiers du bureau (`xdg-open`)
+/// sans bloquer la boucle GTK et en récoltant le sous-processus.
+fn open_folder_in_file_manager(dir: &std::path::Path, status: &Label) {
+    let target = if dir.exists() {
+        dir.to_path_buf()
+    } else if let Some(parent) = dir.parent().filter(|p| p.exists()) {
+        parent.to_path_buf()
+    } else {
+        status.set_label(&format!("Dossier introuvable : {}", dir.display()));
+        return;
+    };
+    match std::process::Command::new("xdg-open")
+        .arg(&target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            status.set_label(&format!("Dossier ouvert : {}", target.display()));
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(e) => status.set_label(&format!("Impossible d'ouvrir {} : {}", target.display(), e)),
+    }
+}
+
 struct LibraryViewState {
     mode: Rc<Cell<crate::config::ViewMode>>,
+    scale: Rc<Cell<crate::config::GridScale>>,
+    sort: Rc<Cell<crate::config::SortOrder>>,
     filter: Rc<RefCell<String>>,
     stack: Stack,
     flowbox: FlowBox,
@@ -182,16 +212,19 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     content.set_margin_top(16);
     content.set_margin_bottom(16);
 
-    let bar = GtkBox::new(Orientation::Horizontal, 10);
+    let bar = GtkBox::new(Orientation::Horizontal, 8);
     bar.add_css_class("toolbar-box");
     let title = Label::new(Some(&format!("Copy Launcher {}", crate::config::VERSION)));
     title.set_hexpand(true);
     title.set_xalign(0.0);
+    title.set_width_chars(6);
+    title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     title.add_css_class("app-title");
 
     let add_btn = Button::default();
-    let albl = Label::new(Some("+ Ajouter un jeu"));
+    let albl = Label::new(Some("+ Ajouter"));
     add_btn.set_child(Some(&albl));
+    add_btn.set_tooltip_text(Some("Ajouter manuellement un exécutable Windows (.exe)"));
     let deps_btn = Button::default();
     let dlbl = Label::new(Some("⚙ Dépendances"));
     deps_btn.set_child(Some(&dlbl));
@@ -214,6 +247,9 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     list.set_selection_mode(gtk4::SelectionMode::None);
     list.add_css_class("games-list");
     let list_scroll = ScrolledWindow::default();
+    list_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    list_scroll.set_overlay_scrolling(false);
+    list_scroll.set_kinetic_scrolling(true);
     list_scroll.set_vexpand(true);
     list_scroll.set_child(Some(&list));
 
@@ -221,17 +257,20 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     flowbox.set_selection_mode(gtk4::SelectionMode::None);
     flowbox.set_homogeneous(false);
     flowbox.set_min_children_per_line(1);
-    flowbox.set_max_children_per_line(12);
-    flowbox.set_column_spacing(8);
-    flowbox.set_row_spacing(10);
+    flowbox.set_max_children_per_line(7);
+    flowbox.set_column_spacing(10);
+    flowbox.set_row_spacing(12);
     flowbox.set_halign(gtk4::Align::Start);
     flowbox.set_valign(gtk4::Align::Start);
     flowbox.set_margin_top(4);
-    flowbox.set_margin_bottom(8);
+    flowbox.set_margin_bottom(12);
+    flowbox.set_margin_end(6);
     flowbox.add_css_class("games-grid");
 
     let grid_scroll = ScrolledWindow::default();
     grid_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    grid_scroll.set_overlay_scrolling(false);
+    grid_scroll.set_kinetic_scrolling(true);
     grid_scroll.set_vexpand(true);
     grid_scroll.set_child(Some(&flowbox));
 
@@ -266,14 +305,40 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     stack.add_named(&empty_wrap, Some("empty"));
 
     let initial_mode = crate::config::load_view_mode();
+    let initial_scale = crate::config::load_grid_scale();
+    let initial_sort = crate::config::load_sort_order();
     let view_mode = Rc::new(Cell::new(initial_mode));
+    let grid_scale = Rc::new(Cell::new(initial_scale));
+    let sort_order = Rc::new(Cell::new(initial_sort));
     let filter_query = Rc::new(RefCell::new(String::new()));
     let stats_lbl = Label::new(Some("🎮 0 jeu"));
     stats_lbl.add_css_class("stats-pill");
 
+    // Recalcul dynamique du nombre de colonnes de la grille au redimensionnement de la fenêtre
+    {
+        let fb_resp = flowbox.clone();
+        let sc_resp = grid_scale.clone();
+        let last_cols = Rc::new(Cell::new(0u32));
+        grid_scroll.add_tick_callback(move |scroll, _| {
+            let avail_w = scroll.width();
+            if avail_w > 60 {
+                // Largeur d'une cellule = poster_width + padding flowboxchild (8) + column_spacing (10)
+                let cell_w = sc_resp.get().poster_width() + 18;
+                let cols = ((avail_w - 14) / cell_w).clamp(1, 20) as u32;
+                if last_cols.get() != cols {
+                    last_cols.set(cols);
+                    fb_resp.set_max_children_per_line(cols);
+                }
+            }
+            gtk4::glib::ControlFlow::Continue
+        });
+    }
+
     VIEW_STATE.with(|slot| {
         *slot.borrow_mut() = Some(LibraryViewState {
             mode: view_mode.clone(),
+            scale: grid_scale.clone(),
+            sort: sort_order.clone(),
             filter: filter_query.clone(),
             stack: stack.clone(),
             flowbox: flowbox.clone(),
@@ -294,7 +359,7 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     let win = ApplicationWindow::builder()
         .application(app)
         .title(&format!("Copy Launcher {}", crate::config::VERSION))
-        .default_width(1360)
+        .default_width(1320)
         .default_height(780)
         .build();
 
@@ -314,8 +379,11 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
 
     // ---------- barre de titre -------------------------------------------------
     let search_btn = Button::default();
-    let slbl = Label::new(Some("🔍 Rechercher un jeu"));
+    let slbl = Label::new(Some("🔍 Rechercher"));
     search_btn.set_child(Some(&slbl));
+    search_btn.set_tooltip_text(Some(
+        "Scanner les jeux installés (Steam, Heroic, Lutris, Bottles, Faugus)",
+    ));
 
     bar.append(&title);
     bar.append(&add_btn);
@@ -324,15 +392,39 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     bar.append(&data_btn);
     bar.append(&update_btn);
 
-    // ---------- sous-barre bibliothèque : compteur + filtre + switch Grille / Liste ---
-    let subbar = GtkBox::new(Orientation::Horizontal, 10);
+    // ---------- sous-barre bibliothèque : compteur + tri + filtre + taille + switch Grille/Liste ---
+    let subbar = GtkBox::new(Orientation::Horizontal, 8);
     subbar.add_css_class("subbar-box");
 
     let spacer = GtkBox::new(Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
 
+    let sort_combo = DropDown::from_strings(&[
+        "Tri : Ajout",
+        "Tri : A → Z",
+        "Tri : En cours",
+        "Tri : Note ★",
+    ]);
+    sort_combo.set_selected(initial_sort.to_index());
+    sort_combo.set_tooltip_text(Some("Trier l'affichage de votre bibliothèque"));
+    sort_combo.connect_selected_notify({
+        let so = sort_order.clone();
+        let ref_cb = refresh_all.clone();
+        move |dd| {
+            let next = crate::config::SortOrder::from_index(dd.selected());
+            if so.get() != next {
+                so.set(next);
+                crate::config::save_sort_order(next);
+                (ref_cb)();
+            }
+        }
+    });
+
     let filter_entry = SearchEntry::new();
-    filter_entry.set_placeholder_text(Some("Filtrer ma bibliothèque…"));
+    filter_entry.set_placeholder_text(Some("Filtrer (Ctrl+F)…"));
+    filter_entry.set_tooltip_text(Some(
+        "Filtrer instantanément par titre ou exécutable (Ctrl+F pour cibler, Échap pour effacer)",
+    ));
     filter_entry.add_css_class("filter-entry");
     filter_entry.connect_search_changed({
         let fq = filter_query.clone();
@@ -342,6 +434,90 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
             (ref_cb)();
         }
     });
+    filter_entry.connect_stop_search({
+        let win_focus = win.clone();
+        move |entry| {
+            entry.set_text("");
+            gtk4::prelude::GtkWindowExt::set_focus(&win_focus, Option::<&gtk4::Widget>::None);
+        }
+    });
+
+    // Raccourci global Ctrl+F pour cibler instantanément le filtre de bibliothèque
+    {
+        let key_ctrl = gtk4::EventControllerKey::new();
+        let fe = filter_entry.clone();
+        key_ctrl.connect_key_pressed(move |_, key, _, mods| {
+            if mods.contains(gtk4::gdk::ModifierType::CONTROL_MASK)
+                && (key == gtk4::gdk::Key::f || key == gtk4::gdk::Key::F)
+            {
+                fe.grab_focus();
+                fe.select_region(0, -1);
+                gtk4::glib::Propagation::Stop
+            } else {
+                gtk4::glib::Propagation::Proceed
+            }
+        });
+        win.add_controller(key_ctrl);
+    }
+
+    // Sélecteur de taille des jaquettes en mode Grille : [ S | M | L ]
+    let scale_box = GtkBox::new(Orientation::Horizontal, 2);
+    scale_box.add_css_class("view-switcher");
+    scale_box.set_visible(initial_mode == crate::config::ViewMode::Grid);
+
+    let btn_s = Button::with_label("S");
+    let btn_m = Button::with_label("M");
+    let btn_l = Button::with_label("L");
+    btn_s.set_tooltip_text(Some("Petites jaquettes (144×216 — bibliothèque dense)"));
+    btn_m.set_tooltip_text(Some("Jaquettes moyennes (176×264 — équilibré)"));
+    btn_l.set_tooltip_text(Some("Grandes jaquettes (214×321 — mise en valeur)"));
+    for b in [&btn_s, &btn_m, &btn_l] {
+        b.add_css_class("scale-toggle-btn");
+        scale_box.append(b);
+    }
+
+    let apply_scale_style = {
+        let (bs, bm, bl) = (btn_s.clone(), btn_m.clone(), btn_l.clone());
+        move |sc: crate::config::GridScale| {
+            bs.remove_css_class("scale-toggle-active");
+            bm.remove_css_class("scale-toggle-active");
+            bl.remove_css_class("scale-toggle-active");
+            match sc {
+                crate::config::GridScale::Compact => bs.add_css_class("scale-toggle-active"),
+                crate::config::GridScale::Normal => bm.add_css_class("scale-toggle-active"),
+                crate::config::GridScale::Large => bl.add_css_class("scale-toggle-active"),
+            }
+        }
+    };
+    apply_scale_style(initial_scale);
+
+    for (btn, target_sc) in [
+        (&btn_s, crate::config::GridScale::Compact),
+        (&btn_m, crate::config::GridScale::Normal),
+        (&btn_l, crate::config::GridScale::Large),
+    ] {
+        btn.connect_clicked({
+            let gs = grid_scale.clone();
+            let apply = apply_scale_style.clone();
+            let ref_cb = refresh_all.clone();
+            let fb = flowbox.clone();
+            let scroll_c = grid_scroll.clone();
+            move |_| {
+                if gs.get() != target_sc {
+                    gs.set(target_sc);
+                    crate::config::save_grid_scale(target_sc);
+                    apply(target_sc);
+                    let avail = scroll_c.width();
+                    if avail > 60 {
+                        let cols =
+                            ((avail - 14) / (target_sc.poster_width() + 18)).clamp(1, 20) as u32;
+                        fb.set_max_children_per_line(cols);
+                    }
+                    (ref_cb)();
+                }
+            }
+        });
+    }
 
     let switcher = GtkBox::new(Orientation::Horizontal, 3);
     switcher.add_css_class("view-switcher");
@@ -352,7 +528,7 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     gt_box.append(&Label::new(Some("Grille")));
     grid_toggle.set_child(Some(&gt_box));
     grid_toggle.add_css_class("view-toggle-btn");
-    grid_toggle.set_tooltip_text(Some("Affichage en galerie de jaquettes"));
+    grid_toggle.set_tooltip_text(Some("Affichage en galerie de jaquettes (ratio 2:3 respecté)"));
 
     let list_toggle = Button::new();
     let lt_box = GtkBox::new(Orientation::Horizontal, 6);
@@ -365,8 +541,11 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     let apply_toggle_style = {
         let gt = grid_toggle.clone();
         let lt = list_toggle.clone();
+        let sb = scale_box.clone();
         move |m: crate::config::ViewMode| {
-            if m == crate::config::ViewMode::Grid {
+            let is_grid = m == crate::config::ViewMode::Grid;
+            sb.set_visible(is_grid);
+            if is_grid {
                 gt.add_css_class("view-toggle-active");
                 lt.remove_css_class("view-toggle-active");
             } else {
@@ -411,6 +590,8 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     subbar.append(&stats_lbl);
     subbar.append(&spacer);
     subbar.append(&filter_entry);
+    subbar.append(&sort_combo);
+    subbar.append(&scale_box);
     subbar.append(&switcher);
 
     content.append(&bar);
@@ -1358,8 +1539,8 @@ fn refresh(
     }
     rows.borrow_mut().clear();
 
-    // 2. Lecture de l'état de vue (mode Grille/Liste + filtre)
-    let (mode, query) = VIEW_STATE.with(|slot| {
+    // 2. Lecture de l'état de vue (mode Grille/Liste, taille, tri, filtre)
+    let (mode, scale, sort_ord, query) = VIEW_STATE.with(|slot| {
         if let Some(vs) = slot.borrow().as_ref() {
             for card in vs.grid_cards.borrow().iter() {
                 match card.parent() {
@@ -1368,15 +1549,25 @@ fn refresh(
                 }
             }
             vs.grid_cards.borrow_mut().clear();
-            (vs.mode.get(), vs.filter.borrow().clone())
+            (
+                vs.mode.get(),
+                vs.scale.get(),
+                vs.sort.get(),
+                vs.filter.borrow().clone(),
+            )
         } else {
-            (crate::config::ViewMode::List, String::new())
+            (
+                crate::config::ViewMode::List,
+                crate::config::GridScale::Normal,
+                crate::config::SortOrder::Added,
+                String::new(),
+            )
         }
     });
 
     let g = games.borrow();
     let total_games = g.games.len();
-    let filtered: Vec<crate::config::Game> = g
+    let mut filtered: Vec<crate::config::Game> = g
         .games
         .iter()
         .filter(|gm| {
@@ -1396,6 +1587,36 @@ fn refresh(
         let _ = check_and_track_running(root, gm, running);
     }
     let active_count = running.borrow().len();
+
+    // Application du tri choisi
+    match sort_ord {
+        crate::config::SortOrder::Added => {}
+        crate::config::SortOrder::Alpha => {
+            filtered.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+        }
+        crate::config::SortOrder::RunningFirst => {
+            let rb = running.borrow();
+            filtered.sort_by(|a, b| {
+                let ra = rb.contains_key(&a.exe.to_string_lossy().into_owned());
+                let rb_flag = rb.contains_key(&b.exe.to_string_lossy().into_owned());
+                rb_flag
+                    .cmp(&ra)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+        crate::config::SortOrder::Metacritic => {
+            filtered.sort_by(|a, b| {
+                let sa = crate::metadata::load_cached(root, &a.exe)
+                    .and_then(|m| m.metacritic)
+                    .unwrap_or(0);
+                let sb = crate::metadata::load_cached(root, &b.exe)
+                    .and_then(|m| m.metacritic)
+                    .unwrap_or(0);
+                sb.cmp(&sa)
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
+        }
+    }
 
     VIEW_STATE.with(|slot| {
         if let Some(vs) = slot.borrow().as_ref() {
@@ -1428,7 +1649,8 @@ fn refresh(
             match mode {
                 crate::config::ViewMode::Grid => {
                     for gm in &filtered {
-                        let card = make_grid_card(gm, root, games, list, status, rows, running);
+                        let card =
+                            make_grid_card(gm, root, scale, games, list, status, rows, running);
                         vs.flowbox.append(&card);
                         vs.grid_cards.borrow_mut().push(card);
                     }
@@ -1478,9 +1700,11 @@ fn check_and_track_running(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_grid_card(
     game: &crate::config::Game,
     root: &crate::config::AppRoot,
+    scale: crate::config::GridScale,
     games: &Rc<RefCell<crate::config::GameList>>,
     list: &ListBox,
     status: &Label,
@@ -1609,6 +1833,22 @@ fn make_grid_card(
         Box::new(move || open_edit_game_window(&r, &g0, &g2, &l2, &st, &rw, &rn))
     };
 
+    let on_open_game_dir = {
+        let exe = game.exe.clone();
+        let st = status.clone();
+        Box::new(move || {
+            if let Some(dir) = exe.parent() {
+                open_folder_in_file_manager(dir, &st);
+            }
+        })
+    };
+
+    let on_open_prefix_dir = {
+        let pfx = root.game_prefix(&game.exe);
+        let st = status.clone();
+        Box::new(move || open_folder_in_file_manager(&pfx, &st))
+    };
+
     let on_download_trainer = {
         let r = root.clone();
         let n = game.name.clone();
@@ -1724,6 +1964,7 @@ fn make_grid_card(
     crate::ui_grid::build_grid_card(
         game,
         root,
+        scale,
         is_running,
         crate::ui_grid::GridCardActions {
             on_launch,
@@ -1731,6 +1972,8 @@ fn make_grid_card(
             on_stop,
             on_info,
             on_edit,
+            on_open_game_dir,
+            on_open_prefix_dir,
             on_download_trainer,
             on_find_trainer,
             on_sync,
@@ -2232,8 +2475,30 @@ fn game_row(
         }
     });
 
+    let open_dir_btn = Button::with_label("📂 Dossier du jeu");
+    open_dir_btn.set_tooltip_text(Some("Ouvrir le dossier d'installation du jeu"));
+    open_dir_btn.connect_clicked({
+        let exe = game.exe.clone();
+        let st = status.clone();
+        move |_| {
+            if let Some(d) = exe.parent() {
+                open_folder_in_file_manager(d, &st);
+            }
+        }
+    });
+
+    let open_pfx_btn = Button::with_label("📁 Préfixe Proton");
+    open_pfx_btn.set_tooltip_text(Some("Ouvrir le dossier du préfixe isolé de ce jeu"));
+    open_pfx_btn.connect_clicked({
+        let pfx = root.game_prefix(&game.exe);
+        let st = status.clone();
+        move |_| open_folder_in_file_manager(&pfx, &st)
+    });
+
     // Construction du menu Options.
     options_box.append(&info_btn);
+    options_box.append(&open_dir_btn);
+    options_box.append(&open_pfx_btn);
     options_box.append(&trainer_btn);
     options_box.append(&find_btn);
     options_box.append(&sync_btn);
@@ -2245,6 +2510,8 @@ fn game_row(
 
     for b in [
         &info_btn,
+        &open_dir_btn,
+        &open_pfx_btn,
         &trainer_btn,
         &find_btn,
         &sync_btn,

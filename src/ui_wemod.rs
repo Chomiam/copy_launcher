@@ -62,7 +62,35 @@ const APP_CSS: &str = r#"
 .filter-entry {
     border-radius: 999px;
     padding: 2px 10px;
-    min-width: 240px;
+    min-width: 140px;
+}
+
+.list-cover-wrap {
+    border-radius: 8px;
+    background-color: rgba(0, 0, 0, 0.22);
+}
+
+button.scale-toggle-btn {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    border-radius: 7px;
+    padding: 4px 8px;
+    min-width: 24px;
+    font-size: 0.82em;
+    font-weight: 700;
+    box-shadow: none;
+    opacity: 0.72;
+}
+
+button.scale-toggle-btn:hover {
+    background-color: alpha(currentColor, 0.08);
+    opacity: 0.95;
+}
+
+button.scale-toggle-active {
+    background-color: alpha(currentColor, 0.16);
+    opacity: 1.0;
 }
 
 .view-switcher {
@@ -192,7 +220,13 @@ flowbox.games-grid > flowboxchild:focus {
 .grid-poster-wrap {
     border-top-left-radius: 12px;
     border-top-right-radius: 12px;
-    background-color: rgba(0, 0, 0, 0.18);
+    background-color: #14171f;
+}
+
+.grid-poster-wrap > frame,
+aspectframe.grid-poster-wrap {
+    border: none;
+    background-color: #14171f;
 }
 
 .grid-card-title {
@@ -275,7 +309,8 @@ button.grid-btn-play-green {
     color: #ffffff;
     border: 1px solid #1a7f4f;
     border-radius: 8px;
-    padding: 4px 7px;
+    padding: 4px 5px;
+    min-width: 26px;
     min-height: 24px;
     box-shadow: 0 2px 5px rgba(38, 162, 105, 0.28);
 }
@@ -297,7 +332,8 @@ button.grid-btn-wemod-blue {
     color: #ffffff;
     border: 1px solid #15539e;
     border-radius: 8px;
-    padding: 4px 7px;
+    padding: 4px 5px;
+    min-width: 26px;
     min-height: 24px;
     box-shadow: 0 2px 5px rgba(28, 113, 216, 0.28);
 }
@@ -319,7 +355,8 @@ button.grid-btn-stop-red {
     color: #ffffff;
     border: 1px solid #961016;
     border-radius: 8px;
-    padding: 4px 7px;
+    padding: 4px 5px;
+    min-width: 26px;
     min-height: 24px;
     box-shadow: 0 2px 5px rgba(192, 28, 40, 0.28);
 }
@@ -336,7 +373,8 @@ button.grid-btn-stop-red:hover {
 
 menubutton.grid-btn-chevron > button {
     border-radius: 8px;
-    padding: 4px 6px;
+    padding: 4px 5px;
+    min-width: 24px;
     min-height: 24px;
     background-color: alpha(currentColor, 0.06);
     border: 1px solid alpha(currentColor, 0.14);

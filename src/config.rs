@@ -211,12 +211,72 @@ pub enum ViewMode {
     List,
 }
 
+/// Densité / taille des jaquettes en mode Grille (respecte toujours le ratio 2:3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum GridScale {
+    Compact,
+    #[default]
+    Normal,
+    Large,
+}
+
+impl GridScale {
+    /// Largeur exacte de la carte en pixels (la hauteur d'affiche vaut `w * 3 / 2`).
+    pub fn poster_width(self) -> i32 {
+        match self {
+            GridScale::Compact => 144,
+            GridScale::Normal => 176,
+            GridScale::Large => 214,
+        }
+    }
+
+    pub fn poster_height(self) -> i32 {
+        (self.poster_width() * 3) / 2
+    }
+}
+
+/// Ordre de tri de la bibliothèque dans l'interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SortOrder {
+    #[default]
+    Added,
+    Alpha,
+    RunningFirst,
+    Metacritic,
+}
+
+impl SortOrder {
+    pub fn to_index(self) -> u32 {
+        match self {
+            SortOrder::Added => 0,
+            SortOrder::Alpha => 1,
+            SortOrder::RunningFirst => 2,
+            SortOrder::Metacritic => 3,
+        }
+    }
+
+    pub fn from_index(idx: u32) -> Self {
+        match idx {
+            1 => SortOrder::Alpha,
+            2 => SortOrder::RunningFirst,
+            3 => SortOrder::Metacritic,
+            _ => SortOrder::Added,
+        }
+    }
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     data_root: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     view_mode: Option<ViewMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    grid_scale: Option<GridScale>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sort_order: Option<SortOrder>,
 }
 
 /// Lit le mode d'affichage sauvegardé par l'utilisateur (par défaut : Grille).
@@ -228,6 +288,26 @@ pub fn load_view_mode() -> ViewMode {
 pub fn save_view_mode(mode: ViewMode) {
     let mut s = load_settings();
     s.view_mode = Some(mode);
+    let _ = save_settings(&s);
+}
+
+pub fn load_grid_scale() -> GridScale {
+    load_settings().grid_scale.unwrap_or_default()
+}
+
+pub fn save_grid_scale(scale: GridScale) {
+    let mut s = load_settings();
+    s.grid_scale = Some(scale);
+    let _ = save_settings(&s);
+}
+
+pub fn load_sort_order() -> SortOrder {
+    load_settings().sort_order.unwrap_or_default()
+}
+
+pub fn save_sort_order(order: SortOrder) {
+    let mut s = load_settings();
+    s.sort_order = Some(order);
     let _ = save_settings(&s);
 }
 
@@ -268,7 +348,7 @@ fn save_settings(s: &Settings) -> Result<()> {
 pub fn clear_preference() -> Result<()> {
     let mut s = load_settings();
     s.data_root = None;
-    if s.view_mode.is_none() {
+    if s.view_mode.is_none() && s.grid_scale.is_none() && s.sort_order.is_none() {
         if let Some(p) = settings_path()
             && p.exists()
         {

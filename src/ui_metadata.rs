@@ -24,10 +24,10 @@ thread_local! {
     static POSTER_TRIED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
-/// Vignette fixe `92x43` affichant `<root>/metadata/<key>.jpg` (`ContentFit::Cover`),
-/// ou un placeholder discret avec `"applications-games-symbolic"`.
+/// Vignette fixe `116x54` (ratio exact `460:215` des bannières Steam) affichant
+/// `<root>/metadata/<key>.jpg` sans distorsion, ou un placeholder discret.
 pub fn cover_widget(root: &AppRoot, exe: &Path) -> GtkBox {
-    build_cover_box(root, exe, 92, 43, 22)
+    build_cover_box(root, exe, 116, 54, 22)
 }
 
 fn build_cover_box(root: &AppRoot, exe: &Path, w: i32, h: i32, icon_px: i32) -> GtkBox {
@@ -36,6 +36,7 @@ fn build_cover_box(root: &AppRoot, exe: &Path, w: i32, h: i32, icon_px: i32) -> 
     outer.set_halign(Align::Center);
     outer.set_valign(Align::Center);
     outer.set_overflow(Overflow::Hidden);
+    outer.add_css_class("list-cover-wrap");
     populate_cover_box(&outer, root, exe, w, h, icon_px);
     outer
 }
@@ -45,15 +46,22 @@ fn populate_cover_box(outer: &GtkBox, root: &AppRoot, exe: &Path, w: i32, h: i32
         outer.remove(&child);
     }
     let img_path = metadata::cover_path(root, exe);
-    if img_path.is_file() {
-        let pic = Picture::for_filename(&img_path);
-        pic.set_content_fit(ContentFit::Cover);
+    if img_path.is_file()
+        && let Ok(tex) = gtk4::gdk::Texture::from_filename(&img_path)
+    {
+        let fit = if tex.width() >= tex.height() {
+            ContentFit::Cover
+        } else {
+            ContentFit::Contain
+        };
+        let pic = Picture::for_paintable(&tex);
+        pic.set_content_fit(fit);
         pic.set_can_shrink(true);
         pic.set_size_request(w, h);
-        pic.set_hexpand(true);
-        pic.set_vexpand(true);
         outer.append(&pic);
-    } else {
+        return;
+    }
+    {
         let frame = Frame::new(None);
         frame.set_size_request(w, h);
         let holder = GtkBox::new(Orientation::Horizontal, 0);
