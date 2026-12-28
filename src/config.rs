@@ -225,9 +225,9 @@ impl GridScale {
     /// Largeur exacte de la carte en pixels (la hauteur d'affiche vaut `w * 3 / 2`).
     pub fn poster_width(self) -> i32 {
         match self {
-            GridScale::Compact => 144,
-            GridScale::Normal => 176,
-            GridScale::Large => 214,
+            GridScale::Compact => 140,
+            GridScale::Normal => 168,
+            GridScale::Large => 204,
         }
     }
 

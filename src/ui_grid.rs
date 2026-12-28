@@ -169,12 +169,16 @@ fn build_poster_visual(root: &AppRoot, game: &Game, scale: GridScale) -> GtkBox 
     mono.set_halign(Align::Fill);
     mono.add_css_class(monogram_gradient_class(&game.name));
 
-    let center = GtkBox::new(Orientation::Vertical, 6);
+    let center = GtkBox::new(Orientation::Vertical, 5);
     center.set_valign(Align::Center);
     center.set_halign(Align::Center);
     center.set_vexpand(true);
     center.set_margin_start(10);
     center.set_margin_end(10);
+
+    let wm_icon = Image::from_icon_name("applications-games-symbolic");
+    wm_icon.set_pixel_size(24);
+    wm_icon.set_opacity(0.55);
 
     let initials = Label::new(Some(&monogram_initials(&game.name)));
     initials.add_css_class("monogram-letters");
@@ -188,6 +192,7 @@ fn build_poster_visual(root: &AppRoot, game: &Game, scale: GridScale) -> GtkBox 
     cap.set_lines(2);
     cap.add_css_class("monogram-caption");
 
+    center.append(&wm_icon);
     center.append(&initials);
     center.append(&cap);
     mono.append(&center);
@@ -536,6 +541,11 @@ pub fn build_grid_card(
         let on_rm = actions.on_remove;
         move |_| (on_rm)()
     });
+
+    play_btn.set_valign(Align::Fill);
+    wemod_btn.set_valign(Align::Fill);
+    stop_btn.set_valign(Align::Fill);
+    opts_btn.set_valign(Align::Fill);
 
     btn_row.append(&play_btn);
     btn_row.append(&wemod_btn);

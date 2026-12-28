@@ -30,27 +30,32 @@ const APP_CSS: &str = r#"
 .toolbar-box {
     background-color: alpha(currentColor, 0.045);
     border: 1px solid alpha(currentColor, 0.10);
-    border-radius: 14px;
-    padding: 10px 14px;
+    border-radius: 13px;
+    padding: 7px 12px;
+}
+
+.toolbar-box button {
+    padding: 5px 10px;
+    border-radius: 9px;
 }
 
 .subbar-box {
-    padding: 2px 4px;
+    padding: 1px 2px;
 }
 
 .app-title {
-    font-size: 1.24em;
+    font-size: 1.16em;
     font-weight: 800;
-    letter-spacing: 0.2px;
+    letter-spacing: 0.15px;
 }
 
 .stats-pill {
-    background-color: alpha(currentColor, 0.06);
-    border: 1px solid alpha(currentColor, 0.10);
+    background-color: alpha(currentColor, 0.055);
+    border: 1px solid alpha(currentColor, 0.11);
     border-radius: 999px;
-    padding: 5px 13px;
-    font-size: 0.88em;
-    font-weight: 600;
+    padding: 5px 12px;
+    font-size: 0.86em;
+    font-weight: 700;
 }
 
 .stats-pill-active {
@@ -62,7 +67,7 @@ const APP_CSS: &str = r#"
 .filter-entry {
     border-radius: 999px;
     padding: 2px 10px;
-    min-width: 140px;
+    min-width: 100px;
 }
 
 .list-cover-wrap {
@@ -207,20 +212,21 @@ flowbox.games-grid > flowboxchild:focus {
 }
 
 .grid-card-running {
-    border-color: rgba(46, 194, 126, 0.72);
+    border-color: rgba(46, 194, 126, 0.78);
     background-color: rgba(46, 194, 126, 0.08);
-    box-shadow: 0 6px 20px rgba(46, 194, 126, 0.22);
+    box-shadow: 0 3px 10px rgba(46, 194, 126, 0.24);
 }
 
 .grid-card-running:hover {
     border-color: #2ec27e;
-    box-shadow: 0 10px 26px rgba(46, 194, 126, 0.32);
+    box-shadow: 0 5px 14px rgba(46, 194, 126, 0.34);
 }
 
 .grid-poster-wrap {
     border-top-left-radius: 12px;
     border-top-right-radius: 12px;
     background-color: #14171f;
+    border-bottom: 1px solid alpha(currentColor, 0.09);
 }
 
 .grid-poster-wrap > frame,
@@ -302,7 +308,7 @@ aspectframe.grid-poster-wrap {
     font-weight: 600;
 }
 
-/* Boutons icônes simplifiés sous chaque jaquette en mode Grille */
+/* Boutons icônes simplifiés sous chaque jaquette en mode Grille (hauteur uniforme) */
 button.grid-btn-play-green {
     background-image: linear-gradient(180deg, #2ec27e 0%, #20975f 100%);
     background-color: #26a269;
@@ -311,7 +317,7 @@ button.grid-btn-play-green {
     border-radius: 8px;
     padding: 4px 5px;
     min-width: 26px;
-    min-height: 24px;
+    min-height: 26px;
     box-shadow: 0 2px 5px rgba(38, 162, 105, 0.28);
 }
 
@@ -334,7 +340,7 @@ button.grid-btn-wemod-blue {
     border-radius: 8px;
     padding: 4px 5px;
     min-width: 26px;
-    min-height: 24px;
+    min-height: 26px;
     box-shadow: 0 2px 5px rgba(28, 113, 216, 0.28);
 }
 
@@ -357,7 +363,7 @@ button.grid-btn-stop-red {
     border-radius: 8px;
     padding: 4px 5px;
     min-width: 26px;
-    min-height: 24px;
+    min-height: 26px;
     box-shadow: 0 2px 5px rgba(192, 28, 40, 0.28);
 }
 
@@ -374,8 +380,8 @@ button.grid-btn-stop-red:hover {
 menubutton.grid-btn-chevron > button {
     border-radius: 8px;
     padding: 4px 5px;
-    min-width: 24px;
-    min-height: 24px;
+    min-width: 26px;
+    min-height: 26px;
     background-color: alpha(currentColor, 0.06);
     border: 1px solid alpha(currentColor, 0.14);
 }
@@ -493,7 +499,7 @@ button.btn-stop-red:active {
     background-color: rgba(28, 113, 216, 0.09);
     border: 1px solid rgba(53, 132, 228, 0.38);
     border-radius: 12px;
-    padding: 10px 14px;
+    padding: 8px 12px;
 }
 
 .wemod-banner-title {
@@ -559,22 +565,26 @@ pub fn build_wemod_banner(
     status: &Label,
     on_changed: Rc<dyn Fn()>,
 ) -> GtkBox {
-    let banner = GtkBox::new(Orientation::Horizontal, 12);
+    let banner = GtkBox::new(Orientation::Horizontal, 10);
     banner.set_widget_name("wemod-banner");
     banner.add_css_class("wemod-banner");
     banner.set_visible(!wemod::is_installed(root));
 
-    let text_col = GtkBox::new(Orientation::Vertical, 2);
+    let warn_icon = gtk4::Image::from_icon_name("dialog-information-symbolic");
+    warn_icon.set_pixel_size(18);
+    warn_icon.set_valign(Align::Center);
+
+    let text_col = GtkBox::new(Orientation::Vertical, 1);
     text_col.set_hexpand(true);
     text_col.set_valign(Align::Center);
 
-    let title = Label::new(Some("⚠ WeMod n'est pas encore installé"));
+    let title = Label::new(Some("WeMod n'est pas encore installé"));
     title.set_xalign(0.0);
     title.set_wrap(true);
     title.add_css_class("wemod-banner-title");
 
     let sub = Label::new(Some(
-        "Installez WeMod en un clic pour utiliser le bouton bleu WeMod sur vos jeux (gestion et désinstallation dans « ⚙ Dépendances »).",
+        "Installez WeMod en un clic pour activer le bouton bleu sur vos jeux (désinstallation dans « Dépendances »).",
     ));
     sub.set_xalign(0.0);
     sub.set_wrap(true);
@@ -583,7 +593,14 @@ pub fn build_wemod_banner(
     text_col.append(&title);
     text_col.append(&sub);
 
-    let install_btn = Button::with_label("⬇ Installer WeMod");
+    let install_btn = Button::new();
+    let ib_row = GtkBox::new(Orientation::Horizontal, 6);
+    ib_row.set_halign(Align::Center);
+    let ib_icon = gtk4::Image::from_icon_name("folder-download-symbolic");
+    ib_icon.set_pixel_size(15);
+    ib_row.append(&ib_icon);
+    ib_row.append(&Label::new(Some("Installer WeMod")));
+    install_btn.set_child(Some(&ib_row));
     install_btn.add_css_class("btn-wemod-blue");
     install_btn.set_valign(Align::Center);
     install_btn.set_tooltip_text(Some(
@@ -600,6 +617,7 @@ pub fn build_wemod_banner(
         }
     });
 
+    banner.append(&warn_icon);
     banner.append(&text_col);
     banner.append(&install_btn);
 

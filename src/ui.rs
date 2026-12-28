@@ -13,7 +13,7 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, DropDown, Entry, FileDialog,
-    FileFilter, FlowBox, Image, Label, ListBox, MenuButton, Orientation, Popover, ProgressBar,
+    FileFilter, Image, Label, ListBox, MenuButton, Orientation, Popover, ProgressBar,
     ScrolledWindow, SearchEntry, Spinner, Stack, StackTransitionType, TextView, Window,
 };
 
@@ -161,11 +161,62 @@ struct LibraryViewState {
     sort: Rc<Cell<crate::config::SortOrder>>,
     filter: Rc<RefCell<String>>,
     stack: Stack,
-    flowbox: FlowBox,
+    grid_scroll: ScrolledWindow,
+    grid_box: GtkBox,
     grid_cards: Rc<RefCell<Vec<GtkBox>>>,
+    grid_cols: Rc<Cell<usize>>,
     stats_lbl: Label,
     empty_title: Label,
     empty_sub: Label,
+}
+
+/// Calcule le nombre de colonnes pouvant tenir dans `avail_w` pixels sans rognage.
+fn compute_grid_cols(avail_w: i32, scale: crate::config::GridScale) -> usize {
+    let card_w = scale.poster_width();
+    let gap = 14;
+    // Avant la première allocation Wayland (avail_w <= 60), largeur utile d'une
+    // fenêtre 980 px (~920 px) -> 5 colonnes nettes en taille M (168 px).
+    let eff_w = if avail_w > 60 { (avail_w - 22).max(card_w) } else { 920 };
+    ((eff_w + gap) / (card_w + gap)).clamp(1, 24) as usize
+}
+
+/// Construit un bouton de barre d'outils avec icône symbolique GTK4 nette + libellé.
+fn make_icon_button(icon_name: &str, text: &str, tooltip: &str) -> (Button, Label) {
+    let btn = Button::new();
+    let row = GtkBox::new(Orientation::Horizontal, 6);
+    row.set_halign(gtk4::Align::Center);
+    let img = Image::from_icon_name(icon_name);
+    img.set_pixel_size(15);
+    let lbl = Label::new(Some(text));
+    row.append(&img);
+    row.append(&lbl);
+    btn.set_child(Some(&row));
+    btn.set_tooltip_text(Some(tooltip));
+    (btn, lbl)
+}
+
+/// Répartit `cards` en lignes horizontales (`GtkBox` `Align::Start`) de `cols` cartes.
+/// Contrairement à `GtkFlowBox`, garantit que 2 jeux s'affichent côte à côte sur la
+/// même ligne sans jamais s'étirer, tout en passant à la ligne quand la fenêtre rétrécit.
+fn repack_grid_rows(grid_box: &GtkBox, cards: &[GtkBox], cols: usize) {
+    let cols = cols.max(1);
+    for card in cards {
+        if let Some(parent_row) = card.parent().and_then(|p| p.downcast::<GtkBox>().ok()) {
+            parent_row.remove(card);
+        }
+    }
+    while let Some(old_row) = grid_box.first_child() {
+        grid_box.remove(&old_row);
+    }
+    for chunk in cards.chunks(cols) {
+        let row = GtkBox::new(Orientation::Horizontal, 14);
+        row.set_halign(gtk4::Align::Start);
+        row.set_valign(gtk4::Align::Start);
+        for card in chunk {
+            row.append(card);
+        }
+        grid_box.append(&row);
+    }
 }
 
 thread_local! {
@@ -204,15 +255,23 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
         crate::config::GameList::load(&root).unwrap_or_default()));
     let rows: Rows = Rc::new(RefCell::new(Vec::new()));
     let running: Running = Rc::new(RefCell::new(HashMap::new()));
+    if std::env::var("COPY_LAUNCHER_TEST_RUNNING").ok().as_deref() == Some("1")
+        && let Some(first) = games.borrow().games.first()
+    {
+        running.borrow_mut().insert(
+            first.exe.to_string_lossy().into_owned(),
+            (999_999, None, std::time::Instant::now()),
+        );
+    }
 
     // ---------- widgets -------------------------------------------------------
-    let content = GtkBox::new(Orientation::Vertical, 12);
-    content.set_margin_start(18);
-    content.set_margin_end(18);
-    content.set_margin_top(16);
-    content.set_margin_bottom(16);
+    let content = GtkBox::new(Orientation::Vertical, 10);
+    content.set_margin_start(16);
+    content.set_margin_end(16);
+    content.set_margin_top(14);
+    content.set_margin_bottom(14);
 
-    let bar = GtkBox::new(Orientation::Horizontal, 8);
+    let bar = GtkBox::new(Orientation::Horizontal, 7);
     bar.add_css_class("toolbar-box");
     let title = Label::new(Some("Ma bibliothèque"));
     title.set_hexpand(true);
@@ -221,26 +280,26 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
     title.add_css_class("app-title");
 
-    let add_btn = Button::default();
-    let albl = Label::new(Some("+ Ajouter"));
-    add_btn.set_child(Some(&albl));
-    add_btn.set_tooltip_text(Some("Ajouter manuellement un exécutable Windows (.exe)"));
-    let deps_btn = Button::default();
-    let dlbl = Label::new(Some("⚙ Dépendances"));
-    deps_btn.set_child(Some(&dlbl));
-    deps_btn.set_tooltip_text(Some(
+    let (add_btn, _) = make_icon_button(
+        "list-add-symbolic",
+        "Ajouter",
+        "Ajouter manuellement un exécutable Windows (.exe)",
+    );
+    let (deps_btn, _) = make_icon_button(
+        "emblem-system-symbolic",
+        "Dépendances",
         "Vérifier les paquets système requis et gérer l'installation de WeMod",
-    ));
-    let data_btn = Button::default();
-    let datalbl = Label::new(Some("📁 Données"));
-    data_btn.set_child(Some(&datalbl));
-    data_btn.set_tooltip_text(Some(&format!("Dossier de données : {}", root.0.display())));
-    let update_btn = Button::default();
-    let update_lbl = Label::new(Some("🔄 Mise à jour"));
-    update_btn.set_child(Some(&update_lbl));
-    update_btn.set_tooltip_text(Some(
+    );
+    let (data_btn, _) = make_icon_button(
+        "folder-symbolic",
+        "Données",
+        &format!("Dossier de données : {}", root.0.display()),
+    );
+    let (update_btn, update_lbl) = make_icon_button(
+        "view-refresh-symbolic",
+        "Mise à jour",
         "Vérifier si une mise à jour de Copy Launcher est disponible",
-    ));
+    );
     let pending_update: Rc<RefCell<Option<crate::update::Update>>> = Rc::new(RefCell::new(None));
 
     let list = ListBox::default();
@@ -253,26 +312,24 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     list_scroll.set_vexpand(true);
     list_scroll.set_child(Some(&list));
 
-    let flowbox = FlowBox::new();
-    flowbox.set_selection_mode(gtk4::SelectionMode::None);
-    flowbox.set_homogeneous(false);
-    flowbox.set_min_children_per_line(1);
-    flowbox.set_max_children_per_line(7);
-    flowbox.set_column_spacing(10);
-    flowbox.set_row_spacing(12);
-    flowbox.set_halign(gtk4::Align::Start);
-    flowbox.set_valign(gtk4::Align::Start);
-    flowbox.set_margin_top(4);
-    flowbox.set_margin_bottom(12);
-    flowbox.set_margin_end(6);
-    flowbox.add_css_class("games-grid");
+    let grid_box = GtkBox::new(Orientation::Vertical, 14);
+    grid_box.set_halign(gtk4::Align::Fill);
+    grid_box.set_valign(gtk4::Align::Start);
+    grid_box.set_margin_top(6);
+    grid_box.set_margin_bottom(10);
+    grid_box.set_margin_start(8);
+    grid_box.set_margin_end(8);
+    grid_box.add_css_class("games-grid");
 
     let grid_scroll = ScrolledWindow::default();
-    grid_scroll.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
+    // PolicyType::External en horizontal : aucune barre horizontale ET n'impose pas la
+    // largeur d'une ligne complète comme largeur minimale de la fenêtre, ce qui permet de
+    // réduire librement la fenêtre et de déclencher le passage à la ligne des cartes !
+    grid_scroll.set_policy(gtk4::PolicyType::External, gtk4::PolicyType::Automatic);
     grid_scroll.set_overlay_scrolling(false);
     grid_scroll.set_kinetic_scrolling(true);
     grid_scroll.set_vexpand(true);
-    grid_scroll.set_child(Some(&flowbox));
+    grid_scroll.set_child(Some(&grid_box));
 
     // État vide élégant (bibliothèque vide ou filtre sans résultat)
     let empty_wrap = GtkBox::new(Orientation::Vertical, 12);
@@ -304,30 +361,58 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     stack.add_named(&list_scroll, Some("list"));
     stack.add_named(&empty_wrap, Some("empty"));
 
-    let initial_mode = crate::config::load_view_mode();
-    let initial_scale = crate::config::load_grid_scale();
+    let mut initial_mode = crate::config::load_view_mode();
+    let mut initial_scale = crate::config::load_grid_scale();
+    if let Ok(tv) = std::env::var("COPY_LAUNCHER_TEST_VIEW") {
+        match tv.as_str() {
+            "list" => initial_mode = crate::config::ViewMode::List,
+            "grid_s" => {
+                initial_mode = crate::config::ViewMode::Grid;
+                initial_scale = crate::config::GridScale::Compact;
+            }
+            "grid_l" => {
+                initial_mode = crate::config::ViewMode::Grid;
+                initial_scale = crate::config::GridScale::Large;
+            }
+            "grid" => initial_mode = crate::config::ViewMode::Grid,
+            _ => {}
+        }
+    }
     let initial_sort = crate::config::load_sort_order();
     let view_mode = Rc::new(Cell::new(initial_mode));
     let grid_scale = Rc::new(Cell::new(initial_scale));
     let sort_order = Rc::new(Cell::new(initial_sort));
     let filter_query = Rc::new(RefCell::new(String::new()));
-    let stats_lbl = Label::new(Some("🎮 0 jeu"));
-    stats_lbl.add_css_class("stats-pill");
+    let stats_pill_box = GtkBox::new(Orientation::Horizontal, 6);
+    stats_pill_box.add_css_class("stats-pill");
+    stats_pill_box.set_valign(gtk4::Align::Center);
+    let stats_icon = Image::from_icon_name("applications-games-symbolic");
+    stats_icon.set_pixel_size(15);
+    let stats_lbl = Label::new(Some("0 jeu"));
+    stats_pill_box.append(&stats_icon);
+    stats_pill_box.append(&stats_lbl);
+    let grid_cols = Rc::new(Cell::new(0usize));
 
     // Recalcul dynamique du nombre de colonnes de la grille au redimensionnement de la fenêtre
     {
-        let fb_resp = flowbox.clone();
         let sc_resp = grid_scale.clone();
-        let last_cols = Rc::new(Cell::new(0u32));
+        let cols_cell = grid_cols.clone();
         grid_scroll.add_tick_callback(move |scroll, _| {
             let avail_w = scroll.width();
             if avail_w > 60 {
-                // Largeur d'une cellule = poster_width + padding flowboxchild (8) + column_spacing (10)
-                let cell_w = sc_resp.get().poster_width() + 18;
-                let cols = ((avail_w - 14) / cell_w).clamp(1, 20) as u32;
-                if last_cols.get() != cols {
-                    last_cols.set(cols);
-                    fb_resp.set_max_children_per_line(cols);
+                let cols = compute_grid_cols(avail_w, sc_resp.get());
+                if cols_cell.get() != cols {
+                    cols_cell.set(cols);
+                    VIEW_STATE.with(|slot| {
+                        if let Some(vs) = slot.borrow().as_ref()
+                            && vs.mode.get() == crate::config::ViewMode::Grid
+                        {
+                            let cards = vs.grid_cards.borrow();
+                            if !cards.is_empty() {
+                                repack_grid_rows(&vs.grid_box, &cards, cols);
+                            }
+                        }
+                    });
                 }
             }
             gtk4::glib::ControlFlow::Continue
@@ -341,8 +426,10 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
             sort: sort_order.clone(),
             filter: filter_query.clone(),
             stack: stack.clone(),
-            flowbox: flowbox.clone(),
+            grid_scroll: grid_scroll.clone(),
+            grid_box: grid_box.clone(),
             grid_cards: Rc::new(RefCell::new(Vec::new())),
+            grid_cols: grid_cols.clone(),
             stats_lbl: stats_lbl.clone(),
             empty_title: empty_title.clone(),
             empty_sub: empty_sub.clone(),
@@ -359,12 +446,20 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
         lbl.set_visible(!lbl.label().trim().is_empty());
     });
 
-    // ---------- fenêtre principale (créée tôt : les handlers en ont besoin) ----
+    let (def_w, def_h) = std::env::var("COPY_LAUNCHER_TEST_SIZE")
+        .ok()
+        .and_then(|s| {
+            let (w, h) = s.split_once('x')?;
+            Some((w.parse::<i32>().ok()?, h.parse::<i32>().ok()?))
+        })
+        .unwrap_or((980, 576));
+
+    // ---------- fenêtre principale (format compact & équilibré à l'ouverture) ----
     let win = ApplicationWindow::builder()
         .application(app)
         .title(&format!("Copy Launcher {}", crate::config::VERSION))
-        .default_width(1320)
-        .default_height(780)
+        .default_width(def_w)
+        .default_height(def_h)
         .build();
 
     let refresh_all: Rc<dyn Fn()> = {
@@ -382,12 +477,11 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     let wemod_banner = crate::ui_wemod::build_wemod_banner(&win, &root, &status, refresh_all.clone());
 
     // ---------- barre de titre -------------------------------------------------
-    let search_btn = Button::default();
-    let slbl = Label::new(Some("🔍 Rechercher"));
-    search_btn.set_child(Some(&slbl));
-    search_btn.set_tooltip_text(Some(
+    let (search_btn, _) = make_icon_button(
+        "system-search-symbolic",
+        "Rechercher",
         "Scanner les jeux installés (Steam, Heroic, Lutris, Bottles, Faugus)",
-    ));
+    );
 
     bar.append(&title);
     bar.append(&add_btn);
@@ -429,6 +523,8 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     filter_entry.set_tooltip_text(Some(
         "Filtrer instantanément par titre ou exécutable (Ctrl+F pour cibler, Échap pour effacer)",
     ));
+    filter_entry.set_width_chars(10);
+    filter_entry.set_max_width_chars(24);
     filter_entry.add_css_class("filter-entry");
     filter_entry.connect_search_changed({
         let fq = filter_query.clone();
@@ -504,19 +600,11 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
             let gs = grid_scale.clone();
             let apply = apply_scale_style.clone();
             let ref_cb = refresh_all.clone();
-            let fb = flowbox.clone();
-            let scroll_c = grid_scroll.clone();
             move |_| {
                 if gs.get() != target_sc {
                     gs.set(target_sc);
                     crate::config::save_grid_scale(target_sc);
                     apply(target_sc);
-                    let avail = scroll_c.width();
-                    if avail > 60 {
-                        let cols =
-                            ((avail - 14) / (target_sc.poster_width() + 18)).clamp(1, 20) as u32;
-                        fb.set_max_children_per_line(cols);
-                    }
                     (ref_cb)();
                 }
             }
@@ -591,7 +679,7 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     switcher.append(&grid_toggle);
     switcher.append(&list_toggle);
 
-    subbar.append(&stats_lbl);
+    subbar.append(&stats_pill_box);
     subbar.append(&spacer);
     subbar.append(&filter_entry);
     subbar.append(&sort_combo);
@@ -772,7 +860,37 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
 
     win.set_child(Some(&content));
     win.present();
+    maybe_capture_test_screenshot(&win);
     win
+}
+
+/// Si `COPY_LAUNCHER_SCREENSHOT=/chemin/image.png` est défini, attend que la
+/// mise en page et le rendu GPU Wayland/GTK4 soient stabilisés, capture un PNG
+/// exact de la fenêtre via `WidgetPaintable` + `gsk::Renderer`, puis ferme l'app.
+fn maybe_capture_test_screenshot(win: &ApplicationWindow) {
+    let Ok(out_path) = std::env::var("COPY_LAUNCHER_SCREENSHOT") else {
+        return;
+    };
+    if out_path.trim().is_empty() {
+        return;
+    }
+    let w = win.clone();
+    gtk4::glib::timeout_add_local(std::time::Duration::from_millis(550), move || {
+        let width = w.width().max(1) as f32;
+        let height = w.height().max(1) as f32;
+        let paintable = gtk4::WidgetPaintable::new(Some(&w));
+        let snapshot = gtk4::Snapshot::new();
+        paintable.snapshot(&snapshot, width as f64, height as f64);
+        if let Some(node) = snapshot.to_node()
+            && let Some(renderer) = w.renderer()
+        {
+            let rect = gtk4::graphene::Rect::new(0.0, 0.0, width, height);
+            let tex = renderer.render_texture(&node, Some(&rect));
+            let _ = tex.save_to_png(&out_path);
+        }
+        w.close();
+        gtk4::glib::ControlFlow::Break
+    });
 }
 
 // ============================================================================
@@ -1547,10 +1665,12 @@ fn refresh(
     let (mode, scale, sort_ord, query) = VIEW_STATE.with(|slot| {
         if let Some(vs) = slot.borrow().as_ref() {
             for card in vs.grid_cards.borrow().iter() {
-                match card.parent() {
-                    Some(parent) => vs.flowbox.remove(&parent),
-                    None => vs.flowbox.remove(card),
+                if let Some(parent_row) = card.parent().and_then(|p| p.downcast::<GtkBox>().ok()) {
+                    parent_row.remove(card);
                 }
+            }
+            while let Some(old_row) = vs.grid_box.first_child() {
+                vs.grid_box.remove(&old_row);
             }
             vs.grid_cards.borrow_mut().clear();
             (
@@ -1627,11 +1747,15 @@ fn refresh(
             let plural = if total_games > 1 { "jeux" } else { "jeu" };
             if active_count > 0 {
                 vs.stats_lbl
-                    .set_label(&format!("🎮 {total_games} {plural}  •  ● {active_count} en cours"));
-                vs.stats_lbl.add_css_class("stats-pill-active");
+                    .set_label(&format!("{total_games} {plural}  •  ● {active_count} en cours"));
+                if let Some(pill) = vs.stats_lbl.parent() {
+                    pill.add_css_class("stats-pill-active");
+                }
             } else {
-                vs.stats_lbl.set_label(&format!("🎮 {total_games} {plural}"));
-                vs.stats_lbl.remove_css_class("stats-pill-active");
+                vs.stats_lbl.set_label(&format!("{total_games} {plural}"));
+                if let Some(pill) = vs.stats_lbl.parent() {
+                    pill.remove_css_class("stats-pill-active");
+                }
             }
 
             if filtered.is_empty() {
@@ -1652,17 +1776,16 @@ fn refresh(
 
             match mode {
                 crate::config::ViewMode::Grid => {
+                    let mut built = Vec::with_capacity(filtered.len());
                     for gm in &filtered {
-                        let card =
-                            make_grid_card(gm, root, scale, games, list, status, rows, running);
-                        vs.flowbox.append(&card);
-                        if let Some(fbc) = card.parent() {
-                            fbc.set_halign(gtk4::Align::Start);
-                            fbc.set_valign(gtk4::Align::Start);
-                            fbc.set_hexpand(false);
-                        }
-                        vs.grid_cards.borrow_mut().push(card);
+                        built.push(make_grid_card(
+                            gm, root, scale, games, list, status, rows, running,
+                        ));
                     }
+                    let cols = compute_grid_cols(vs.grid_scroll.width(), scale);
+                    vs.grid_cols.set(cols);
+                    repack_grid_rows(&vs.grid_box, &built, cols);
+                    *vs.grid_cards.borrow_mut() = built;
                     vs.stack.set_visible_child_name("grid");
                 }
                 crate::config::ViewMode::List => {
