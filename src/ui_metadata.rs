@@ -47,17 +47,15 @@ fn populate_cover_box(outer: &GtkBox, root: &AppRoot, exe: &Path, w: i32, h: i32
     }
     let img_path = metadata::cover_path(root, exe);
     if img_path.is_file()
-        && let Ok(tex) = gtk4::gdk::Texture::from_filename(&img_path)
+        && let Ok(scaled) = gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(&img_path, w, h, true)
     {
-        let fit = if tex.width() >= tex.height() {
-            ContentFit::Cover
-        } else {
-            ContentFit::Contain
-        };
+        let tex = gtk4::gdk::Texture::for_pixbuf(&scaled);
         let pic = Picture::for_paintable(&tex);
-        pic.set_content_fit(fit);
-        pic.set_can_shrink(true);
-        pic.set_size_request(w, h);
+        pic.set_content_fit(ContentFit::Contain);
+        pic.set_can_shrink(false);
+        pic.set_halign(Align::Center);
+        pic.set_valign(Align::Center);
+        pic.set_hexpand(true);
         outer.append(&pic);
         return;
     }

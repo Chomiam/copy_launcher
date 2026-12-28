@@ -214,7 +214,7 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
 
     let bar = GtkBox::new(Orientation::Horizontal, 8);
     bar.add_css_class("toolbar-box");
-    let title = Label::new(Some(&format!("Copy Launcher {}", crate::config::VERSION)));
+    let title = Label::new(Some("Ma bibliothèque"));
     title.set_hexpand(true);
     title.set_xalign(0.0);
     title.set_width_chars(6);
@@ -352,8 +352,12 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     let status = Label::default();
     status.set_wrap(true);
     status.set_xalign(0.0);
-    status.set_margin_top(4);
+    status.set_margin_top(2);
     status.add_css_class("status-bar");
+    status.set_visible(false);
+    status.connect_label_notify(|lbl| {
+        lbl.set_visible(!lbl.label().trim().is_empty());
+    });
 
     // ---------- fenêtre principale (créée tôt : les handlers en ont besoin) ----
     let win = ApplicationWindow::builder()
@@ -1652,6 +1656,11 @@ fn refresh(
                         let card =
                             make_grid_card(gm, root, scale, games, list, status, rows, running);
                         vs.flowbox.append(&card);
+                        if let Some(fbc) = card.parent() {
+                            fbc.set_halign(gtk4::Align::Start);
+                            fbc.set_valign(gtk4::Align::Start);
+                            fbc.set_hexpand(false);
+                        }
                         vs.grid_cards.borrow_mut().push(card);
                     }
                     vs.stack.set_visible_child_name("grid");

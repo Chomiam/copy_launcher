@@ -11,8 +11,8 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{
-    Align, AspectFrame, Box as GtkBox, Button, ContentFit, DropDown, GestureClick, Image, Label,
-    MenuButton, Orientation, Overflow, Overlay, Picture, Popover, Separator,
+    Align, Box as GtkBox, Button, ContentFit, DropDown, GestureClick, Image, Label, MenuButton,
+    Orientation, Overflow, Overlay, Picture, Popover, Separator,
 };
 
 use crate::config::{AppRoot, Game, GridScale};
@@ -80,7 +80,8 @@ fn monogram_gradient_class(title: &str) -> &'static str {
     CLASSES[hash % CLASSES.len()]
 }
 
-fn short_card_subtitle(meta: Option<&GameMetadata>, game: &Game) -> String {
+fn short_card_subtitle(meta: Option<&GameMetadata>, game: &Game, has_trainer: bool) -> String {
+    let tr_tag = if has_trainer { " • ⚡ FLiNG" } else { "" };
     if let Some(m) = meta {
         let studio = m
             .developers
@@ -93,37 +94,42 @@ fn short_card_subtitle(meta: Option<&GameMetadata>, game: &Game) -> String {
             .split(|c: char| !c.is_ascii_digit())
             .find(|t| t.len() == 4 && (t.starts_with("19") || t.starts_with("20")));
         match (!studio.is_empty(), year) {
-            (true, Some(y)) => return format!("{studio} • {y}"),
-            (true, None) => return studio.to_string(),
-            (false, Some(y)) => return y.to_string(),
+            (true, Some(y)) => return format!("{studio} • {y}{tr_tag}"),
+            (true, None) => return format!("{studio}{tr_tag}"),
+            (false, Some(y)) => return format!("{y}{tr_tag}"),
             (false, None) => {}
         }
         if let Some(genre) = m.genres.first() {
-            return genre.clone();
+            return format!("{genre}{tr_tag}");
         }
     }
-    game.exe
+    let exe_name = game
+        .exe
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "Windows (.exe)".to_string())
+        .unwrap_or_else(|| "Windows (.exe)".to_string());
+    format!("{exe_name}{tr_tag}")
 }
 
-/// Construit le bloc visuel de la jaquette verrouillé au ratio exact `2:3` :
-/// - Si l'image est une affiche verticale proche de `2:3` (ex. `300x450` ou `600x900`),
-///   elle remplit 100 % du cadre sans rognage ni déformation.
-/// - Si seule une bannière horizontale (`460x215`) ou carrée est disponible,
-///   `ContentFit::Contain` préserve intégralement ses proportions sans couper le logo.
-fn build_poster_visual(root: &AppRoot, game: &Game, scale: GridScale) -> AspectFrame {
+/// Construit le bloc visuel de la jaquette redimensionné exactement à `(w, h)` via `Pixbuf` :
+/// - Évite le piège GTK4 où `GtkPicture` réclame la largeur native `600 px` de la texture
+///   comme largeur naturelle et étire toute la carte à `600 px` !
+/// - Affiche verticale ~`2:3` (`300x450`, `600x900`) : mise à l'échelle exacte `(w, h)`.
+/// - Bannière horizontale (`460x215`) ou format atypique : `preserve_aspect_ratio = true`
+///   centré dans le cadre `(w, h)` sans jamais déformer ni rogner le logo.
+fn build_poster_visual(root: &AppRoot, game: &Game, scale: GridScale) -> GtkBox {
     let w = scale.poster_width();
     let h = scale.poster_height();
 
-    let aspect = AspectFrame::new(0.5, 0.5, 2.0 / 3.0, false);
-    aspect.set_size_request(w, h);
-    aspect.set_halign(Align::Fill);
-    aspect.set_valign(Align::Start);
-    aspect.set_overflow(Overflow::Hidden);
-    aspect.add_css_class("grid-poster-wrap");
-    aspect.set_cursor_from_name(Some("pointer"));
+    let box_frame = GtkBox::new(Orientation::Vertical, 0);
+    box_frame.set_size_request(w, h);
+    box_frame.set_halign(Align::Start);
+    box_frame.set_valign(Align::Start);
+    box_frame.set_hexpand(false);
+    box_frame.set_vexpand(false);
+    box_frame.set_overflow(Overflow::Hidden);
+    box_frame.add_css_class("grid-poster-wrap");
+    box_frame.set_cursor_from_name(Some("pointer"));
 
     let poster = metadata::poster_path(root, &game.exe);
     let header = metadata::cover_path(root, &game.exe);
@@ -136,25 +142,25 @@ fn build_poster_visual(root: &AppRoot, game: &Game, scale: GridScale) -> AspectF
     };
 
     if let Some(img_path) = chosen
-        && let Ok(tex) = gtk4::gdk::Texture::from_filename(&img_path)
+        && let Ok(probe) = gtk4::gdk_pixbuf::Pixbuf::from_file(&img_path)
     {
-        let tw = tex.width().max(1) as f64;
-        let th = tex.height().max(1) as f64;
-        let img_ratio = tw / th;
-        let target_ratio = 2.0 / 3.0;
-        // Tolérance de 8 % autour du ratio 2:3 ; au-delà on affiche en Contain sans couper
-        let fit = if (img_ratio - target_ratio).abs() <= 0.08 {
-            ContentFit::Cover
-        } else {
-            ContentFit::Contain
-        };
+        let sw = probe.width().max(1) as f64;
+        let sh = probe.height().max(1) as f64;
+        let preserve_ratio = (sw / sh - (2.0 / 3.0)).abs() > 0.08;
 
-        let pic = Picture::for_paintable(&tex);
-        pic.set_can_shrink(true);
-        pic.set_content_fit(fit);
-        pic.set_size_request(w, h);
-        aspect.set_child(Some(&pic));
-        return aspect;
+        if let Ok(scaled) =
+            gtk4::gdk_pixbuf::Pixbuf::from_file_at_scale(&img_path, w, h, preserve_ratio)
+        {
+            let tex = gtk4::gdk::Texture::for_pixbuf(&scaled);
+            let pic = Picture::for_paintable(&tex);
+            pic.set_can_shrink(false);
+            pic.set_content_fit(ContentFit::Contain);
+            pic.set_halign(Align::Center);
+            pic.set_valign(Align::Center);
+            pic.set_vexpand(true);
+            box_frame.append(&pic);
+            return box_frame;
+        }
     }
 
     let mono = GtkBox::new(Orientation::Vertical, 8);
@@ -185,8 +191,8 @@ fn build_poster_visual(root: &AppRoot, game: &Game, scale: GridScale) -> AspectF
     center.append(&initials);
     center.append(&cap);
     mono.append(&center);
-    aspect.set_child(Some(&mono));
-    aspect
+    box_frame.append(&mono);
+    box_frame
 }
 
 /// Construit une carte complète de jeu pour la vue Grille (`FlowBox`),
@@ -265,15 +271,6 @@ pub fn build_grid_card(
         run_pill.set_margin_top(7);
         run_pill.set_can_target(false);
         overlay.add_overlay(&run_pill);
-    } else if !trainers.is_empty() {
-        let tr_pill = Label::new(Some("⚡ FLiNG"));
-        tr_pill.add_css_class("poster-badge-trainer");
-        tr_pill.set_halign(Align::Start);
-        tr_pill.set_valign(Align::Start);
-        tr_pill.set_margin_start(7);
-        tr_pill.set_margin_top(7);
-        tr_pill.set_can_target(false);
-        overlay.add_overlay(&tr_pill);
     }
 
     if let Some(score) = cached_meta.as_ref().and_then(|m| m.metacritic) {
@@ -312,7 +309,7 @@ pub fn build_grid_card(
     title_lbl.add_css_class("grid-card-title");
     title_lbl.set_tooltip_text(Some(&game.name));
 
-    let sub_str = short_card_subtitle(cached_meta.as_ref(), game);
+    let sub_str = short_card_subtitle(cached_meta.as_ref(), game, !trainers.is_empty());
     let sub_lbl = Label::new(Some(&sub_str));
     sub_lbl.set_xalign(0.0);
     sub_lbl.set_hexpand(true);
