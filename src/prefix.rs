@@ -317,26 +317,86 @@ pub fn find_wine() -> Option<PathBuf> {
     None
 }
 
+/// Contexte Steam d'un exécutable : `(appid, Option<install_dir>, Option<steamapps_dir>)`.
+/// Résolu depuis `steam_appid.txt` adjacent ou depuis `appmanifest_*.acf` dans `steamapps/`.
+fn steam_game_context(exe: &Path) -> Option<(String, Option<PathBuf>, Option<PathBuf>)> {
+    let manifest_ctx = || -> Option<(String, PathBuf, PathBuf)> {
+        let steamapps = exe
+            .ancestors()
+            .find(|a| a.file_name().is_some_and(|f| f == "steamapps"))?
+            .to_path_buf();
+        let rd = std::fs::read_dir(&steamapps).ok()?;
+        for e in rd.flatten() {
+            let fname = e.file_name().to_string_lossy().into_owned();
+            if !fname.starts_with("appmanifest_") || !fname.ends_with(".acf") {
+                continue;
+            }
+            let Ok(txt) = std::fs::read_to_string(e.path()) else {
+                continue;
+            };
+            let Some(installdir) = vdf_kv(&txt, "installdir") else {
+                continue;
+            };
+            let Some(appid) = vdf_kv(&txt, "appid") else {
+                continue;
+            };
+            let gdir = steamapps.join("common").join(&installdir);
+            if !appid.is_empty() && exe.starts_with(&gdir) {
+                return Some((appid, gdir, steamapps));
+            }
+        }
+        None
+    };
+
+    if let Some((appid, gdir, steamapps)) = manifest_ctx() {
+        return Some((appid, Some(gdir), Some(steamapps)));
+    }
+    for anc in exe.ancestors().skip(1).take(3) {
+        if let Ok(txt) = std::fs::read_to_string(anc.join("steam_appid.txt")) {
+            let id = txt.trim();
+            if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+                return Some((id.to_string(), Some(anc.to_path_buf()), None));
+            }
+        }
+    }
+    None
+}
+
+fn vdf_kv(txt: &str, key: &str) -> Option<String> {
+    let pat = format!("\"{key}\"");
+    txt.lines().find_map(|line| {
+        let rest = &line[line.find(&pat)? + pat.len()..];
+        let rest2 = &rest[rest.find('"')? + 1..];
+        Some(rest2[..rest2.find('"')?].to_string())
+    })
+}
+
 /// Jeu Steam ? Fichier `steam_appid.txt` à côté de l'exe, ou chemin sous
 /// `steamapps/` (bibliothèque Steam).
 pub fn is_steam_game(exe: &Path) -> bool {
-    if let Some(dir) = exe.parent() {
-        if dir.join("steam_appid.txt").is_file() {
-            return true;
-        }
-    }
-    exe.to_string_lossy().contains("/steamapps/")
+    steam_game_context(exe).is_some() || exe.to_string_lossy().contains("/steamapps/")
 }
 
-/// AppID du jeu (fichier `steam_appid.txt` à côté de l'exe), s'il existe.
+/// AppID du jeu (`appmanifest_*.acf` de la bibliothèque Steam ou `steam_appid.txt`).
 pub fn steam_appid(exe: &Path) -> Option<String> {
-    let txt = std::fs::read_to_string(exe.parent()?.join("steam_appid.txt")).ok()?;
-    let id = txt.trim().to_string();
-    if id.is_empty() {
-        None
-    } else {
-        Some(id)
-    }
+    steam_game_context(exe).map(|(id, _, _)| id)
+}
+
+/// Démarre le client Steam Linux en arrière-plan (`steam -silent`) s'il est installé.
+pub fn start_steam_background() -> bool {
+    Command::new("steam")
+        .arg("-silent")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|mut child| {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            true
+        })
+        .unwrap_or(false)
 }
 
 /// Le client Steam (natif Linux) est-il lancé ? Processus `steam` ou
@@ -725,13 +785,59 @@ fn compose_dll_overrides(for_proton: bool, old_clr: bool) -> Option<String> {
     }
 }
 
-/// Écrit le `dxvk.conf` d'un préfixe (DXVK_CONFIG_FILE lu par dxgi/d3d11/vkd3d).
+/// Injecte l'environnement Steam (`SteamAppId`, `SteamGameId`, `STEAM_COMPAT_APP_ID`,
+/// chemins de bibliothèque) et crée `steam_appid.txt` s'il manque à côté du jeu :
+/// indispensable pour que `SteamAPI_Init()` réussisse hors lancement Steam direct
+/// et pour éviter que `SteamAPI_RestartAppIfNecessary` ne déporte le jeu hors du
+/// préfixe isolé de Copy Launcher.
+fn apply_steam_app_env(cmd: &mut Command, exe: &Path, for_proton: bool) {
+    let Some((appid, install_dir, steamapps_dir)) = steam_game_context(exe) else {
+        return;
+    };
+    cmd.env("SteamAppId", &appid);
+    cmd.env("SteamGameId", &appid);
+    cmd.env("STEAM_COMPAT_APP_ID", &appid);
+    if for_proton {
+        if let Some(ref gdir) = install_dir {
+            cmd.env("STEAM_COMPAT_INSTALL_PATH", gdir);
+        }
+        if let Some(ref sapps) = steamapps_dir {
+            cmd.env("STEAM_COMPAT_LIBRARY_PATHS", sapps);
+        }
+    }
+    if let Some(exe_dir) = exe.parent() {
+        let appid_file = exe_dir.join("steam_appid.txt");
+        if !appid_file.exists() {
+            let _ = std::fs::write(&appid_file, format!("{appid}\n"));
+        }
+    }
+}
+
+/// Vrai si l'exécutable nécessite Wine Mono (`*mscoree=b`) plutôt que le CLR
+/// `.NET Framework 4.8` natif installé pour WeMod :
+/// 1) exécutable ciblant le vieux CLR `.NET 1.x / 2.0`, OU
+/// 2) jeu FNA / XNA / Mono embarquant sa propre `mscorlib.dll` / `monoconfig` /
+///    `Mono.Posix.dll` (ex. Chasm, Celeste, Terraria, Stardew Valley Legacy),
+///    qui plante sous `mscoree.dll` natif `.NET 4.8`.
+fn exe_needs_wine_mono(exe: &Path) -> bool {
+    if let Some(dir) = exe.parent() {
+        let has_mono_runtime = dir.join("monoconfig").is_file()
+            || dir.join("monomachineconfig").is_file()
+            || dir.join("Mono.Posix.dll").is_file()
+            || (dir.join("FNA.dll").is_file() && dir.join("mscorlib.dll").is_file());
+        if has_mono_runtime {
+            return true;
+        }
+    }
+    exe_targets_old_clr(exe)
+}
 /// Historique : enableDummyCompositionSwapchain=0 poussé → aucune fenêtre créée ;
 /// =1 poussé → présent fullscreen natif figé sur X11 → écran noir. Le présent
 /// borderless rendu était le présent de DXVK sans conf (dxgi natif) : c'est lui
 /// qui rend bien sous X11. Donc on ne pousse AUCUN dxvk.conf au jeu — le seul
 /// cas d'écriture est un `DXVK_CONFIG_FILE` hérité qu'on veut rendre persistant,
 /// et sinon rien (le préfixe garde dxvk.conf par défaut, jamais poussé).
+/// Écrit le `dxvk.conf` d'un préfixe (DXVK_CONFIG_FILE lu par dxgi/d3d11/vkd3d).
 fn write_prefix_dxvk_conf(prefix_dir: &Path) -> Option<PathBuf> {
     let path = prefix_dir.join("dxvk.conf");
     // déjà écrit avec le DXVK hérité → on ne réécrit pas
@@ -752,11 +858,8 @@ fn write_prefix_dxvk_conf(prefix_dir: &Path) -> Option<PathBuf> {
 /// les deux tournent en parallèle. `args` : options de lancement du jeu
 /// (champ « options de lancement »), vides pour un trainer/WeMod.
 pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>, args: &[String]) -> Result<u32> {
-    // dxvk.conf dédié au préfixe (DXVK_CONFIG_FILE) : présent natif sur l'écran.
-    // NB : seul le DXVK hérité est rendu persistant — on ne pousse plus
-    // enableDummyCompositionSwapchain, qui figeait le présent en fullscreen
-    // natif sous X11 (écran noir).
     let dxvk_conf = write_prefix_dxvk_conf(prefix_dir);
+    let needs_mono = exe_needs_wine_mono(exe);
 
     // --- avec Proton ---
     // Proton forcé (menu par jeu) s'il est valide, sinon détection auto.
@@ -784,21 +887,18 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>,
         cmd.env("STEAM_COMPAT_DATA_PATH", &compat);
         cmd.env("WINEPREFIX", compat.join("pfx"));
         cmd.env("STEAM_COMPAT_CLIENT_INSTALL_PATH", steam_install_path());
+        apply_steam_app_env(&mut cmd, exe, true);
         // MangoHud hérité du launcher peut suspendre le rendu : on le coupe.
         cmd.env("MANGOHUD", "0");
-        // dxvk.conf : présent natif sur l'écran géré (DXVK_CONFIG_FILE lu par
-        // dxgi/d3d11/vkd3d). Remplit aussi un DXVK_CONFIG_FILE hérité.
         if let Some(ref c) = dxvk_conf {
             cmd.env("DXVK_CONFIG_FILE", c);
         }
-        // Override de fenêtre/résolution pour que la surface de jeu soit
-        // attachée à l'écran natif. Ne pousser des overrides dll QUE si un
-        // WINEDLLOVERRIDES existe déjà dans l'environnement : sinon, pousser
-        // "d3d11=n;dxgi=n" force Proton à re-évaluer use_dxvk_dxgi=False au
-        // setup du préfixe (dxgi builtin au lieu de dxgi natif DXVK), ce qui
-        // bascule le rendu sur wined3d et casse l'affichage. Les overrides ne
-        // sont poussés que s'il y en avait déjà un à conservé.
-        if let Some(ov) = compose_dll_overrides(true, exe_targets_old_clr(exe)) {
+        if needs_mono {
+            // Évite que l'assistant manette Xalia (.NET 4.8) de Proton ne charge la
+            // mscorlib.dll Mono locale du jeu avec *mscoree=b et ne plante.
+            cmd.env("PROTON_USE_XALIA", "0");
+        }
+        if let Some(ov) = compose_dll_overrides(true, needs_mono) {
             cmd.env("WINEDLLOVERRIDES", ov);
         }
         // X11/Wayland : propagate DISPLAY, XAUTHORITY, XDG_RUNTIME_DIR, session
@@ -839,10 +939,11 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>,
             prefix_dir.join("wine_prefix")
         };
         cmd.env("WINEPREFIX", &wineprefix);
+        apply_steam_app_env(&mut cmd, exe, false);
         if let Some(ref c) = dxvk_conf {
             cmd.env("DXVK_CONFIG_FILE", c);
         }
-        if let Some(ov) = compose_dll_overrides(false, exe_targets_old_clr(exe)) {
+        if let Some(ov) = compose_dll_overrides(false, needs_mono) {
             cmd.env("WINEDLLOVERRIDES", ov);
         }
         inherit_display_env(&mut cmd);

@@ -39,22 +39,68 @@ pub fn search_query(title: &str) -> String {
     tokenize_words(title).join(" ")
 }
 
-/// Variantes de recherche (titre complet + chaque mot du nom).
+/// Variantes de recherche haute précision :
+/// 1) titre complet normalisé (« Core Keeper »),
+/// 2) variante ré-espacée aux frontières camelCase (« CoreKeeper » → « core keeper »),
+/// 3) titre de base sans sous-titre / mention d'édition (« Control Ultimate Edition » → « Control »).
+/// On ne cherche PAS chaque mot court séparément (« Core », « Keeper »), ce qui
+/// ramenait des trainers d'autres jeux (« Armored Core VI », « Graveyard Keeper »).
 fn query_variants(title: &str) -> Vec<String> {
-    let mut v = vec![search_query(title)]; // titre tel quel (espaces ou non)
-    for word in title.split(|c: char| c.is_whitespace() || !c.is_alphanumeric()) {
-        if word.chars().count() >= 3 { v.push(word.to_string()); }
-    }
-    // variante ré-espacée aux frontières camelCase : « OnimushaWotS » →
-    // « onimusha wot s », que FLiNG comprend mieux que le nom collé.
+    let mut v: Vec<String> = Vec::new();
+    let mut push_q = |q: String| {
+        let t = q.trim().to_string();
+        if !t.is_empty() && !v.iter().any(|s| s.eq_ignore_ascii_case(&t)) {
+            v.push(t);
+        }
+    };
+
+    let base_q = search_query(title);
+    push_q(base_q);
+
+    // variante ré-espacée aux frontières camelCase (« OnimushaWotS » → « onimusha wots »)
     let spaced = tokenize_words(title).join(" ");
-    if !spaced.is_empty() && spaced != search_query(title) { v.push(spaced); }
-    // déduplication
-    let mut seen: Vec<String> = Vec::new();
-    for q in &v {
-        if !seen.iter().any(|s| s == q) { seen.push(q.clone()); }
+    push_q(spaced);
+
+    // titre avant ':' ou ' - ' (« The Witcher 3: Wild Hunt » → « The Witcher 3 »)
+    for sep in [":", " - ", " – ", " — "] {
+        if let Some((head, _)) = title.split_once(sep) {
+            let h = search_query(head);
+            if h.chars().count() >= 3 {
+                push_q(h);
+            }
+        }
     }
-    seen
+
+    // titre nettoyé des suffixes d'édition (« Control Ultimate Edition » → « Control »)
+    let stripped = strip_edition_words(title);
+    if stripped.chars().count() >= 3 {
+        push_q(stripped);
+    }
+
+    v
+}
+
+fn strip_edition_words(title: &str) -> String {
+    const EDITION_NOISE: &[&str] = &[
+        "ultimate",
+        "definitive",
+        "complete",
+        "edition",
+        "remastered",
+        "remake",
+        "goty",
+        "deluxe",
+        "enhanced",
+        "director",
+        "directors",
+        "cut",
+        "anniversary",
+    ];
+    let kept: Vec<String> = tokenize_words(title)
+        .into_iter()
+        .filter(|w| !EDITION_NOISE.contains(&w.as_str()))
+        .collect();
+    kept.join(" ")
 }
 
 /// Dossier du trainer d'un jeu donné (même nom que le préfixe).
@@ -189,34 +235,246 @@ fn html_links(html: &str) -> Vec<(String, String)> {
 /// puis fallback sur flingtrainer.us.
 const SITES: [&str; 2] = ["https://flingtrainer.com", "https://flingtrainer.us"];
 
-/// Cherche les pages de trainers pour un titre sur FLiNG.
+/// Extrait uniquement le HTML des vrais résultats de recherche FLiNG (blocs
+/// `<article ...>...</article>`), en excluant totalement la barre latérale
+/// « Popular Trainers » / « Recent Posts », l'en-tête et le pied de page.
+/// Renvoie une chaîne vide si la page indique « 0 Search results » ou « Nothing Found ».
+fn extract_search_results_html(html: &str) -> String {
+    if html.contains("0 Search results")
+        || html.contains("Nothing Found")
+        || html.contains("class=\"no-results")
+    {
+        return String::new();
+    }
+
+    let mut articles = String::new();
+    let mut rest = html;
+    while let Some(start) = rest.find("<article") {
+        let after_start = &rest[start..];
+        if let Some(end_rel) = after_start.find("</article>") {
+            let end = end_rel + "</article>".len();
+            articles.push_str(&after_start[..end]);
+            articles.push('\n');
+            rest = &after_start[end..];
+        } else {
+            articles.push_str(after_start);
+            break;
+        }
+    }
+    if !articles.is_empty() {
+        return articles;
+    }
+
+    // Repli si un miroir n'utilise pas <article> : borner à id="content" avant la sidebar
+    if let Some(c_idx) = html.find("id=\"content\"") {
+        let sub = &html[c_idx..];
+        let cut = sub
+            .find("Popular Trainers")
+            .or_else(|| sub.find("id=\"sidebar\""))
+            .unwrap_or(sub.len());
+        return sub[..cut].to_string();
+    }
+    String::new()
+}
+
+/// Normalise une URL d'article trainer FLiNG (supprime `#comments`, paramètres superflus).
+fn normalize_trainer_page_url(raw_href: &str, site: &str) -> Option<String> {
+    let no_frag = raw_href.split('#').next().unwrap_or("").trim();
+    if no_frag.is_empty() || !no_frag.contains("-trainer") {
+        return None;
+    }
+    // Exclure les liens de téléchargement/catégorie/tag qui ne sont pas des pages d'articles
+    if no_frag.contains("/tag/") || no_frag.contains("/category/") || no_frag.contains("?replytocom=") {
+        return None;
+    }
+    let abs = if no_frag.starts_with('/') {
+        format!("{}{}", site, no_frag)
+    } else {
+        no_frag.to_string()
+    };
+    Some(abs)
+}
+
+/// Cherche les pages d'articles de trainers pour une requête sur FLiNG
+/// (uniquement dans la zone des vrais résultats `<article>`, hors sidebar).
 pub fn search_titles(query: &str) -> Result<Vec<String>> {
     let mut found: Vec<String> = Vec::new();
     for site in SITES {
         let url = format!("{}/?s={}", site, url_escape(query));
-        let body = match curl_stdout(&url) { Ok(b) => b, Err(_) => continue };
-        // lien vers un article de trainer : « …-trainer »
-        for (_t, h) in html_links(&body) {
-            if !h.contains("-trainer") { continue; }
-            let abs = if h.starts_with('/') { format!("{}{}", site, &h) } else { h.clone() };
-            if !found.contains(&abs) { found.push(abs); }
+        let body = match curl_stdout(&url) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        for page in parse_search_result_pages(&body, site) {
+            if !found.contains(&page) {
+                found.push(page);
+            }
+        }
+        if !found.is_empty() {
+            // flingtrainer.com a répondu avec de vrais résultats : inutile de doubler avec .us
+            break;
         }
     }
-    found.truncate(6);
     Ok(found)
 }
 
-/// Fusionne les pages trouvées pour plusieurs variantes de requête.
+fn parse_search_result_pages(html: &str, site: &str) -> Vec<String> {
+    let results_html = extract_search_results_html(html);
+    if results_html.is_empty() {
+        return Vec::new();
+    }
+    let mut found: Vec<String> = Vec::new();
+    for (_t, h) in html_links(&results_html) {
+        if let Some(abs) = normalize_trainer_page_url(&h, site)
+            && !found.contains(&abs)
+        {
+            found.push(abs);
+        }
+    }
+    found
+}
+
+/// Mots significatifs normalisés d'un titre de jeu (hors articles / suffixes d'édition).
+fn significant_title_words(title: &str) -> Vec<String> {
+    const STOP: &[&str] = &[
+        "the", "of", "a", "an", "and", "in", "on", "to", "for", "at", "by", "et", "de", "du",
+        "des", "la", "le", "les", "edition", "ultimate", "definitive", "complete", "remastered",
+        "goty", "deluxe", "enhanced", "director", "directors", "cut",
+    ];
+    let norm = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    let all: Vec<String> = tokenize_words(title)
+        .into_iter()
+        .map(|w| norm(&w))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let filtered: Vec<String> = all
+        .iter()
+        .filter(|w| !STOP.contains(&w.as_str()))
+        .cloned()
+        .collect();
+    if filtered.is_empty() {
+        all
+    } else {
+        filtered
+    }
+}
+
+/// Mots normalisés du slug d'une URL FLiNG, nettoyés du suffixe `-trainer` et
+/// d'un éventuel identifiant numérique final (`...-trainer-16095388215`).
+fn trainer_slug_words(page: &str) -> Vec<String> {
+    let norm = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    let tail = page.split('#').next().unwrap_or(page).trim_end_matches('/');
+    let slug = tail.rsplit('/').next().unwrap_or("").to_lowercase();
+    let mut parts: Vec<String> = slug
+        .split('-')
+        .map(norm)
+        .filter(|w| !w.is_empty())
+        .collect();
+    // Retire un éventuel timestamp numérique final après "trainer" (> 5 chiffres)
+    if parts
+        .last()
+        .is_some_and(|last| last.len() >= 6 && last.bytes().all(|b| b.is_ascii_digit()))
+    {
+        parts.pop();
+    }
+    if parts.last().is_some_and(|last| last == "trainer") {
+        parts.pop();
+    }
+    parts
+}
+
+/// Vrai si au moins un mot significatif de `query` apparaît dans le slug de `page`
+/// (filtre souple pour la recherche manuelle « 🔎 Trainer »).
+fn has_any_query_word_match(query: &str, page: &str) -> bool {
+    let qwords = significant_title_words(query);
+    let swords = trainer_slug_words(page);
+    if qwords.is_empty() || swords.is_empty() {
+        return false;
+    }
+    qwords.iter().any(|qw| {
+        swords.iter().any(|sw| {
+            sw == qw || (qw.len() >= 4 && sw.starts_with(qw))
+        })
+    })
+}
+
+/// Validation stricte pour l'association AUTOMATIQUE d'un trainer à un jeu :
+/// empêche totalement d'associer « Graveyard Keeper » ou « Armored Core VI » à
+/// « Core Keeper », ou « Palworld » à « Chasm ».
+pub fn is_confident_trainer_match(title: &str, page: &str) -> bool {
+    let sig = significant_title_words(title);
+    let slug_all = trainer_slug_words(page);
+    if sig.is_empty() || slug_all.is_empty() {
+        return false;
+    }
+    const SLUG_IGNORE: &[&str] = &[
+        "the", "of", "a", "an", "and", "in", "on", "to", "for", "edition", "ultimate",
+        "definitive", "complete", "remastered", "remake", "goty", "deluxe", "enhanced",
+        "director", "directors", "cut", "anniversary", "early", "access", "hd", "redux",
+    ];
+    const SEQUEL_TOKENS: &[&str] = &["2", "3", "4", "5", "6", "ii", "iii", "iv", "v", "vi"];
+
+    let slug_sig: Vec<&String> = slug_all
+        .iter()
+        .filter(|w| !SLUG_IGNORE.contains(&w.as_str()))
+        .collect();
+
+    let extra_words: Vec<&&String> = slug_sig.iter().filter(|w| !sig.contains(w)).collect();
+    // Empêche d'associer une suite numérotée au premier opus (« Hades » ≠ « Hades II »)
+    if extra_words
+        .iter()
+        .any(|w| SEQUEL_TOKENS.contains(&w.as_str()))
+    {
+        return false;
+    }
+
+    let matched = sig.iter().filter(|w| slug_all.contains(w)).count();
+    let extra = extra_words.len();
+
+    let ok = match sig.len() {
+        1 => {
+            // Titre à 1 mot (ex. « Chasm », « Control », « Hades ») : hors mots
+            // d'édition déjà filtrés par SLUG_IGNORE, aucun mot étranger n'est
+            // autorisé (« Chasm » ≠ « Chasm Crawl », « Doom » ≠ « Doom Eternal »).
+            matched == 1 && extra == 0
+        }
+        2 => {
+            // Titre à 2 mots significatifs (ex. « Core Keeper ») : les 2 mots
+            // doivent être présents, avec au plus 1 qualificatif additionnel.
+            matched == 2 && extra <= 1
+        }
+        n => {
+            // Titre à 3+ mots : au moins ~70 % des mots significatifs + le 1er mot
+            let required = (n * 2).div_ceil(3);
+            let first_ok = slug_all.contains(&sig[0]);
+            matched >= required && first_ok && extra <= 2
+        }
+    };
+    ok && score_page(title, page) >= 5
+}
+
+/// Fusionne les pages trouvées pour plusieurs variantes de requête (recherche manuelle UI).
 pub fn search_titles_multi(variants: &[String], title: &str) -> Vec<String> {
     let mut found: Vec<String> = Vec::new();
     for query in variants {
         for page in search_titles(query).unwrap_or_default() {
-            if !found.contains(&page) { found.push(page); }
+            if !found.contains(&page) && has_any_query_word_match(title, &page) {
+                found.push(page);
+            }
         }
     }
-    // trie par pertinence : l'article du jeu lui-même d'abord
-    found.sort_by(|a, b| score_page(title, b).cmp(&score_page(title, a)));
-    found.truncate(10);
+    found.sort_by_key(|p| std::cmp::Reverse(score_page(title, p)));
+    found.truncate(12);
     found
 }
 
@@ -382,17 +640,24 @@ pub fn fetch_trainer_named(root: &crate::config::AppRoot, dir_key: &str, title: 
     clear_dir_entries(&dir);
     std::fs::create_dir_all(&dir)?;
 
-    // variantes de recherche (titre complet + mots du nom collé) ; la page
-    // exacte est essayée en premier.
+    // variantes de recherche haute précision ; seules les pages validées par
+    // `is_confident_trainer_match` sont acceptées en téléchargement automatique.
     let variants = query_variants(title);
-    let pages = search_titles_multi(&variants, title);
+    let pages: Vec<String> = search_titles_multi(&variants, title)
+        .into_iter()
+        .filter(|p| is_confident_trainer_match(title, p))
+        .collect();
+
+    if pages.is_empty() {
+        anyhow::bail!("aucun trainer FLiNG correspondant à « {} »", title);
+    }
 
     for page in &pages {
         if let Ok(p) = download_from_page(&dir, page) {
             return Ok(p);
         }
     }
-    anyhow::bail!("Trainer téléchargé mais aucun exécutable trouvé pour « {} »", title)
+    anyhow::bail!("Trainer trouvé mais aucun exécutable récupéré pour « {} »", title)
 }
 
 /// Télécharge un trainer depuis une page FLiNG précise (choix utilisateur via
@@ -445,7 +710,14 @@ pub fn page_title(url: &str) -> String {
 fn download_from_page(dir: &Path, page: &str) -> Result<PathBuf> {
     // domaine de l'article (https://flingtrainer.com, …) pour normaliser
     let site = page.split("/").take(3).collect::<Vec<_>>().join("/");
-    let html = curl_stdout(page)?;
+    let full_html = curl_stdout(page)?;
+    // cibler en priorité le corps <article> de la page pour ignorer la sidebar
+    let article_only = extract_search_results_html(&full_html);
+    let html = if article_only.is_empty() {
+        full_html.as_str()
+    } else {
+        article_only.as_str()
+    };
     // liens zips/rars directs ET liens « downloads/… » (les redirections
     // du site donnent le fichier réel, ex. Onimusha….Trainer-FLiNG.zip)
     let mut links = download_links(&html, &site);
@@ -727,5 +999,90 @@ mod tests {
 
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn search_html_ignores_zero_results_and_sidebar_popular_trainers() {
+        let zero_results_html = r#"
+            <div id="content">
+              <h1>0 Search results</h1>
+              <div class="notebox">For the term "<span>Chasm</span>".</div>
+            </div>
+            <div class="sidebar">
+              <h3>Popular Trainers</h3>
+              <ul>
+                <li><a href="https://flingtrainer.com/trainer/palworld-trainer/">Palworld Trainer</a></li>
+                <li><a href="https://flingtrainer.com/trainer/cyberpunk-2077-trainer-16095388215/">Cyberpunk 2077 Trainer</a></li>
+              </ul>
+            </div>
+        "#;
+        assert!(
+            parse_search_result_pages(zero_results_html, "https://flingtrainer.com").is_empty()
+        );
+
+        let real_results_html = r#"
+            <div id="content">
+              <h1>85 Search results</h1>
+              <article class="post">
+                <h2><a href="https://flingtrainer.com/trainer/core-keeper-trainer/">Core Keeper Trainer</a></h2>
+                <a href="https://flingtrainer.com/trainer/core-keeper-trainer/#comments">12</a>
+              </article>
+              <article class="post">
+                <h2><a href="https://flingtrainer.com/trainer/graveyard-keeper-trainer/">Graveyard Keeper Trainer</a></h2>
+              </article>
+            </div>
+            <div class="sidebar">
+              <h3>Popular Trainers</h3>
+              <a href="https://flingtrainer.com/trainer/palworld-trainer/">Palworld Trainer</a>
+            </div>
+        "#;
+        let pages = parse_search_result_pages(real_results_html, "https://flingtrainer.com");
+        assert_eq!(
+            pages,
+            vec![
+                "https://flingtrainer.com/trainer/core-keeper-trainer/",
+                "https://flingtrainer.com/trainer/graveyard-keeper-trainer/",
+            ]
+        );
+    }
+
+    #[test]
+    fn confident_match_accepts_exact_games_and_rejects_unrelated_or_partial() {
+        assert!(!is_confident_trainer_match(
+            "Chasm",
+            "https://flingtrainer.com/trainer/palworld-trainer/"
+        ));
+        assert!(!is_confident_trainer_match(
+            "Chasm",
+            "https://flingtrainer.us/chasm-crawl-trainer/"
+        ));
+        assert!(!is_confident_trainer_match(
+            "Hades",
+            "https://flingtrainer.com/trainer/hades-ii-trainer/"
+        ));
+        assert!(is_confident_trainer_match(
+            "Control",
+            "https://flingtrainer.com/trainer/control-ultimate-edition-trainer/"
+        ));
+        assert!(is_confident_trainer_match(
+            "Core Keeper",
+            "https://flingtrainer.com/trainer/core-keeper-trainer/"
+        ));
+        assert!(!is_confident_trainer_match(
+            "Core Keeper",
+            "https://flingtrainer.com/trainer/graveyard-keeper-trainer/"
+        ));
+        assert!(!is_confident_trainer_match(
+            "Core Keeper",
+            "https://flingtrainer.com/trainer/armored-core-vi-fires-of-rubicon-trainer/"
+        ));
+        assert!(is_confident_trainer_match(
+            "Control Ultimate Edition",
+            "https://flingtrainer.com/trainer/control-trainer/"
+        ));
+        assert!(is_confident_trainer_match(
+            "Children of Morta",
+            "https://flingtrainer.com/trainer/children-of-morta-trainer/"
+        ));
     }
 }

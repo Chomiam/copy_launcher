@@ -2287,18 +2287,43 @@ fn launch_game(
                 .as_ref()
                 .and_then(|c| trainers.get(c.selected() as usize))
                 .cloned();
-            let tr = crate::trainer::spawn_trainer(root, game, sel.as_deref());
-            running
-                .borrow_mut()
-                .insert(game.exe.to_string_lossy().into_owned(), (pid, tr));
-            let msg = match tr {
-                Some(tpid) => format!(
-                    "« {} » lancé (pid {}) — trainer aussi (pid {})",
-                    game.name, pid, tpid
-                ),
-                None => format!("« {} » lancé (pid {})", game.name, pid),
-            };
-            status.set_label(&msg);
+            let has_trainer = sel.is_some()
+                || crate::trainer::find_latest_trainer(root, &game.exe).is_some();
+            let key = game.exe.to_string_lossy().into_owned();
+            running.borrow_mut().insert(key.clone(), (pid, None));
+
+            if has_trainer {
+                status.set_label(&format!(
+                    "« {} » lancé (pid {}) — lancement du trainer dans 2,5 s…",
+                    game.name, pid
+                ));
+                let r_c = root.clone();
+                let g_c = game.clone();
+                let rn_c = running.clone();
+                let st_c = status.clone();
+                // Décale légèrement le trainer pour laisser `proton run` initialiser
+                // le préfixe (`pfx.lock`) sans course entre deux wrappers Proton.
+                gtk4::glib::timeout_add_local(
+                    std::time::Duration::from_millis(2500),
+                    move || {
+                        if rn_c.borrow().contains_key(&key) {
+                            let tr = crate::trainer::spawn_trainer(&r_c, &g_c, sel.as_deref());
+                            if let Some(entry) = rn_c.borrow_mut().get_mut(&key) {
+                                entry.1 = tr;
+                            }
+                            if let Some(tpid) = tr {
+                                st_c.set_label(&format!(
+                                    "« {} » lancé (pid {}) — trainer actif (pid {})",
+                                    g_c.name, pid, tpid
+                                ));
+                            }
+                        }
+                        gtk4::glib::ControlFlow::Break
+                    },
+                );
+            } else {
+                status.set_label(&format!("« {} » lancé (pid {})", game.name, pid));
+            }
         }
         Err(e) => status.set_label(&format!("Lancement : {}", e)),
     }
@@ -2433,20 +2458,73 @@ Lance le client Steam puis relance le jeu, ou lance quand même.",
             dlg.close();
         }
     });
-    let go = Button::with_label("Lancer quand même");
-    go.add_css_class("suggested-action");
-    let on_continue = RefCell::new(Some(on_continue));
-    go.connect_clicked({
+    let on_continue = Rc::new(RefCell::new(Some(on_continue)));
+    let start_steam_btn = Button::with_label("🚀 Démarrer Steam et lancer");
+    start_steam_btn.add_css_class("suggested-action");
+    start_steam_btn.set_visible(crate::deps::have("steam"));
+    start_steam_btn.connect_clicked({
         let dlg = dlg.clone();
+        let on_cont = on_continue.clone();
+        let gname = game.name.clone();
         move |_| {
             dlg.close();
-            if let Some(f) = on_continue.borrow_mut().take() {
+            if !crate::prefix::start_steam_background() {
+                if let Some(f) = on_cont.borrow_mut().take() {
+                    f();
+                }
+                return;
+            }
+            let busy = BusyWin::show(
+                "Démarrage du client Steam",
+                &format!(
+                    "Démarrage de Steam en arrière-plan avant le lancement de « {} »…",
+                    gname
+                ),
+            );
+            let ticks = Rc::new(RefCell::new(0u32));
+            let ready_ticks = Rc::new(RefCell::new(0u32));
+            let on_cont2 = on_cont.clone();
+            gtk4::glib::timeout_add_local(std::time::Duration::from_millis(500), move || {
+                let mut t = ticks.borrow_mut();
+                *t += 1;
+                if crate::prefix::steam_client_running() {
+                    let mut rt = ready_ticks.borrow_mut();
+                    *rt += 1;
+                    // Laisse ~3 s à Steam après apparition du processus pour ouvrir son pipe IPC
+                    if *rt >= 6 {
+                        busy.close();
+                        if let Some(f) = on_cont2.borrow_mut().take() {
+                            f();
+                        }
+                        return gtk4::glib::ControlFlow::Break;
+                    }
+                }
+                if *t >= 40 {
+                    busy.close();
+                    if let Some(f) = on_cont2.borrow_mut().take() {
+                        f();
+                    }
+                    return gtk4::glib::ControlFlow::Break;
+                }
+                gtk4::glib::ControlFlow::Continue
+            });
+        }
+    });
+
+    let go = Button::with_label("Lancer quand même");
+    go.connect_clicked({
+        let dlg = dlg.clone();
+        let on_cont = on_continue.clone();
+        move |_| {
+            dlg.close();
+            if let Some(f) = on_cont.borrow_mut().take() {
                 f();
             }
         }
     });
     hbar.append(&cancel);
     hbar.append(&go);
+    hbar.append(&start_steam_btn);
     content.append(&hbar);
     dlg.set_child(Some(&content));
     dlg.present();
