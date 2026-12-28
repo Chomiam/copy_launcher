@@ -6,6 +6,7 @@ mod prefix;
 mod sync;
 mod trainer;
 mod ui;
+mod ui_grid;
 mod ui_metadata;
 mod ui_update;
 mod ui_wemod;

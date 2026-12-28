@@ -6,15 +6,15 @@
 //   temps que le jeu, vérification/installation des dépendances.
 // ============================================================================
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{
     Application, ApplicationWindow, Box as GtkBox, Button, DropDown, Entry, FileDialog,
-    FileFilter, Image, Label, ListBox, MenuButton, Orientation, Popover, ProgressBar,
-    ScrolledWindow, Spinner, TextView, Window,
+    FileFilter, FlowBox, Image, Label, ListBox, MenuButton, Orientation, Popover, ProgressBar,
+    ScrolledWindow, SearchEntry, Spinner, Stack, StackTransitionType, TextView, Window,
 };
 
 /// Libellé court d'un trainer pour le menu déroulant : « %20 » décodé et nom
@@ -127,6 +127,21 @@ type Rows = Rc<RefCell<Vec<GtkBox>>>;
 /// Processus lancés par jeu : clé = chemin exe, valeur = (pid jeu, pid trainer/wemod, instant de lancement).
 type Running = Rc<RefCell<HashMap<String, (u32, Option<u32>, std::time::Instant)>>>;
 
+struct LibraryViewState {
+    mode: Rc<Cell<crate::config::ViewMode>>,
+    filter: Rc<RefCell<String>>,
+    stack: Stack,
+    flowbox: FlowBox,
+    grid_cards: Rc<RefCell<Vec<GtkBox>>>,
+    stats_lbl: Label,
+    empty_title: Label,
+    empty_sub: Label,
+}
+
+thread_local! {
+    static VIEW_STATE: RefCell<Option<LibraryViewState>> = const { RefCell::new(None) };
+}
+
 // ------------------------------------------------------------------ entrée --
 pub fn run(root: crate::config::AppRoot) -> anyhow::Result<()> {
     let app = Application::builder()
@@ -198,8 +213,74 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     let list = ListBox::default();
     list.set_selection_mode(gtk4::SelectionMode::None);
     list.add_css_class("games-list");
-    let scroll = ScrolledWindow::default();
-    scroll.set_child(Some(&list));
+    let list_scroll = ScrolledWindow::default();
+    list_scroll.set_vexpand(true);
+    list_scroll.set_child(Some(&list));
+
+    let flowbox = FlowBox::new();
+    flowbox.set_selection_mode(gtk4::SelectionMode::None);
+    flowbox.set_homogeneous(false);
+    flowbox.set_min_children_per_line(2);
+    flowbox.set_max_children_per_line(10);
+    flowbox.set_column_spacing(10);
+    flowbox.set_row_spacing(12);
+    flowbox.set_valign(gtk4::Align::Start);
+    flowbox.set_margin_top(4);
+    flowbox.set_margin_bottom(8);
+    flowbox.add_css_class("games-grid");
+
+    let grid_scroll = ScrolledWindow::default();
+    grid_scroll.set_vexpand(true);
+    grid_scroll.set_child(Some(&flowbox));
+
+    // État vide élégant (bibliothèque vide ou filtre sans résultat)
+    let empty_wrap = GtkBox::new(Orientation::Vertical, 12);
+    empty_wrap.set_valign(gtk4::Align::Center);
+    empty_wrap.set_halign(gtk4::Align::Center);
+    empty_wrap.set_vexpand(true);
+    empty_wrap.add_css_class("empty-hero");
+    let empty_icon = Image::from_icon_name("applications-games-symbolic");
+    empty_icon.set_pixel_size(48);
+    empty_icon.add_css_class("dim-label");
+    let empty_title = Label::new(Some("Aucun jeu dans votre bibliothèque"));
+    empty_title.add_css_class("title-3");
+    let empty_sub = Label::new(Some(
+        "Cliquez sur « 🔍 Rechercher un jeu » pour scanner Steam, Heroic, Lutris ou Bottles, ou ajoutez un fichier .exe.",
+    ));
+    empty_sub.set_wrap(true);
+    empty_sub.set_max_width_chars(56);
+    empty_sub.set_justify(gtk4::Justification::Center);
+    empty_sub.add_css_class("dim-label");
+    empty_wrap.append(&empty_icon);
+    empty_wrap.append(&empty_title);
+    empty_wrap.append(&empty_sub);
+
+    let stack = Stack::new();
+    stack.set_vexpand(true);
+    stack.set_transition_type(StackTransitionType::Crossfade);
+    stack.set_transition_duration(180);
+    stack.add_named(&grid_scroll, Some("grid"));
+    stack.add_named(&list_scroll, Some("list"));
+    stack.add_named(&empty_wrap, Some("empty"));
+
+    let initial_mode = crate::config::load_view_mode();
+    let view_mode = Rc::new(Cell::new(initial_mode));
+    let filter_query = Rc::new(RefCell::new(String::new()));
+    let stats_lbl = Label::new(Some("🎮 0 jeu"));
+    stats_lbl.add_css_class("stats-pill");
+
+    VIEW_STATE.with(|slot| {
+        *slot.borrow_mut() = Some(LibraryViewState {
+            mode: view_mode.clone(),
+            filter: filter_query.clone(),
+            stack: stack.clone(),
+            flowbox: flowbox.clone(),
+            grid_cards: Rc::new(RefCell::new(Vec::new())),
+            stats_lbl: stats_lbl.clone(),
+            empty_title: empty_title.clone(),
+            empty_sub: empty_sub.clone(),
+        });
+    });
 
     let status = Label::default();
     status.set_wrap(true);
@@ -211,8 +292,8 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     let win = ApplicationWindow::builder()
         .application(app)
         .title(&format!("Copy Launcher {}", crate::config::VERSION))
-        .default_width(1400)
-        .default_height(640)
+        .default_width(1360)
+        .default_height(780)
         .build();
 
     let refresh_all: Rc<dyn Fn()> = {
@@ -241,10 +322,99 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     bar.append(&data_btn);
     bar.append(&update_btn);
 
+    // ---------- sous-barre bibliothèque : compteur + filtre + switch Grille / Liste ---
+    let subbar = GtkBox::new(Orientation::Horizontal, 10);
+    subbar.add_css_class("subbar-box");
+
+    let spacer = GtkBox::new(Orientation::Horizontal, 0);
+    spacer.set_hexpand(true);
+
+    let filter_entry = SearchEntry::new();
+    filter_entry.set_placeholder_text(Some("Filtrer ma bibliothèque…"));
+    filter_entry.add_css_class("filter-entry");
+    filter_entry.connect_search_changed({
+        let fq = filter_query.clone();
+        let ref_cb = refresh_all.clone();
+        move |entry| {
+            *fq.borrow_mut() = entry.text().trim().to_lowercase();
+            (ref_cb)();
+        }
+    });
+
+    let switcher = GtkBox::new(Orientation::Horizontal, 3);
+    switcher.add_css_class("view-switcher");
+
+    let grid_toggle = Button::new();
+    let gt_box = GtkBox::new(Orientation::Horizontal, 6);
+    gt_box.append(&Image::from_icon_name("view-grid-symbolic"));
+    gt_box.append(&Label::new(Some("Grille")));
+    grid_toggle.set_child(Some(&gt_box));
+    grid_toggle.add_css_class("view-toggle-btn");
+    grid_toggle.set_tooltip_text(Some("Affichage en galerie de jaquettes"));
+
+    let list_toggle = Button::new();
+    let lt_box = GtkBox::new(Orientation::Horizontal, 6);
+    lt_box.append(&Image::from_icon_name("view-list-symbolic"));
+    lt_box.append(&Label::new(Some("Liste")));
+    list_toggle.set_child(Some(&lt_box));
+    list_toggle.add_css_class("view-toggle-btn");
+    list_toggle.set_tooltip_text(Some("Affichage en liste détaillée"));
+
+    let apply_toggle_style = {
+        let gt = grid_toggle.clone();
+        let lt = list_toggle.clone();
+        move |m: crate::config::ViewMode| {
+            if m == crate::config::ViewMode::Grid {
+                gt.add_css_class("view-toggle-active");
+                lt.remove_css_class("view-toggle-active");
+            } else {
+                lt.add_css_class("view-toggle-active");
+                gt.remove_css_class("view-toggle-active");
+            }
+        }
+    };
+    apply_toggle_style(initial_mode);
+
+    grid_toggle.connect_clicked({
+        let vm = view_mode.clone();
+        let apply = apply_toggle_style.clone();
+        let ref_cb = refresh_all.clone();
+        move |_| {
+            if vm.get() != crate::config::ViewMode::Grid {
+                vm.set(crate::config::ViewMode::Grid);
+                crate::config::save_view_mode(crate::config::ViewMode::Grid);
+                apply(crate::config::ViewMode::Grid);
+                (ref_cb)();
+            }
+        }
+    });
+
+    list_toggle.connect_clicked({
+        let vm = view_mode.clone();
+        let apply = apply_toggle_style;
+        let ref_cb = refresh_all.clone();
+        move |_| {
+            if vm.get() != crate::config::ViewMode::List {
+                vm.set(crate::config::ViewMode::List);
+                crate::config::save_view_mode(crate::config::ViewMode::List);
+                apply(crate::config::ViewMode::List);
+                (ref_cb)();
+            }
+        }
+    });
+
+    switcher.append(&grid_toggle);
+    switcher.append(&list_toggle);
+
+    subbar.append(&stats_lbl);
+    subbar.append(&spacer);
+    subbar.append(&filter_entry);
+    subbar.append(&switcher);
+
     content.append(&bar);
     content.append(&wemod_banner);
-    content.append(&scroll);
-    scroll.set_vexpand(true);
+    content.append(&subbar);
+    content.append(&stack);
     content.append(&status);
 
     // ---------- refresh (reconstruction des lignes) ---------------------------
@@ -1162,7 +1332,8 @@ fn spawn_trainer_download(
     });
 }
 
-/// Reconstruit toutes les lignes du ListBox et synchronise la bannière WeMod.
+/// Reconstruit la vue active (Grille de jaquettes ou Liste détaillée), applique
+/// le filtre instantané et synchronise la bannière WeMod ainsi que le compteur.
 fn refresh(
     list: &ListBox,
     games: &Rc<RefCell<crate::config::GameList>>,
@@ -1172,17 +1343,11 @@ fn refresh(
     running: &Running,
 ) {
     crate::ui_wemod::sync_banner_from_list(list, root);
-    // Vider le ListBox en retirant les lignes mémorisées. On retire d'abord
-    // par widget (les refs mémorisées peuvent être périmées si la liste
-    // contient déjà un autre widget à ce poste), puis on vide le reste via
-    // clear() — sans warning « Tried to remove non-child ».
+
+    // 1. Nettoyage ListBox
     {
         let rb = rows.borrow();
         for w in rb.iter() {
-            // un widget ajouté au ListBox est wrappé dans un ListBoxRow :
-            // c'est CE row (le parent) qu'il faut retirer. Retirer le widget
-            // interne échoue silencieusement (« Tried to remove non-child »)
-            // et la ligne fantôme reste affichée jusqu'au redémarrage.
             match w.parent() {
                 Some(parent) => list.remove(&parent),
                 None => list.remove(w),
@@ -1190,12 +1355,389 @@ fn refresh(
         }
     }
     rows.borrow_mut().clear();
+
+    // 2. Lecture de l'état de vue (mode Grille/Liste + filtre)
+    let (mode, query) = VIEW_STATE.with(|slot| {
+        if let Some(vs) = slot.borrow().as_ref() {
+            for card in vs.grid_cards.borrow().iter() {
+                match card.parent() {
+                    Some(parent) => vs.flowbox.remove(&parent),
+                    None => vs.flowbox.remove(card),
+                }
+            }
+            vs.grid_cards.borrow_mut().clear();
+            (vs.mode.get(), vs.filter.borrow().clone())
+        } else {
+            (crate::config::ViewMode::List, String::new())
+        }
+    });
+
     let g = games.borrow();
-    for game in g.games.iter() {
-        let row = game_row(game, root, games, list, status, rows, running);
-        list.append(&row);
-        rows.borrow_mut().push(row.clone());
+    let total_games = g.games.len();
+    let filtered: Vec<crate::config::Game> = g
+        .games
+        .iter()
+        .filter(|gm| {
+            if query.is_empty() {
+                true
+            } else {
+                gm.name.to_lowercase().contains(&query)
+                    || gm.exe.to_string_lossy().to_lowercase().contains(&query)
+            }
+        })
+        .cloned()
+        .collect();
+    drop(g);
+
+    // Détecte aussi d'éventuels processus déjà lancés pour mettre à jour le compteur
+    for gm in &filtered {
+        let _ = check_and_track_running(root, gm, running);
     }
+    let active_count = running.borrow().len();
+
+    VIEW_STATE.with(|slot| {
+        if let Some(vs) = slot.borrow().as_ref() {
+            let plural = if total_games > 1 { "jeux" } else { "jeu" };
+            if active_count > 0 {
+                vs.stats_lbl
+                    .set_label(&format!("🎮 {total_games} {plural}  •  ● {active_count} en cours"));
+                vs.stats_lbl.add_css_class("stats-pill-active");
+            } else {
+                vs.stats_lbl.set_label(&format!("🎮 {total_games} {plural}"));
+                vs.stats_lbl.remove_css_class("stats-pill-active");
+            }
+
+            if filtered.is_empty() {
+                if total_games == 0 {
+                    vs.empty_title.set_label("Aucun jeu dans votre bibliothèque");
+                    vs.empty_sub.set_label(
+                        "Cliquez sur « 🔍 Rechercher un jeu » pour scanner Steam, Heroic, Lutris ou Bottles, ou ajoutez un fichier .exe.",
+                    );
+                } else {
+                    vs.empty_title
+                        .set_label(&format!("Aucun jeu ne correspond à « {} »", query));
+                    vs.empty_sub
+                        .set_label("Effacez le champ de recherche pour réafficher toute votre bibliothèque.");
+                }
+                vs.stack.set_visible_child_name("empty");
+                return;
+            }
+
+            match mode {
+                crate::config::ViewMode::Grid => {
+                    for gm in &filtered {
+                        let card = make_grid_card(gm, root, games, list, status, rows, running);
+                        vs.flowbox.append(&card);
+                        vs.grid_cards.borrow_mut().push(card);
+                    }
+                    vs.stack.set_visible_child_name("grid");
+                }
+                crate::config::ViewMode::List => {
+                    for gm in &filtered {
+                        let row = game_row(gm, root, games, list, status, rows, running);
+                        list.append(&row);
+                        rows.borrow_mut().push(row);
+                    }
+                    vs.stack.set_visible_child_name("list");
+                }
+            }
+        } else {
+            for gm in &filtered {
+                let row = game_row(gm, root, games, list, status, rows, running);
+                list.append(&row);
+                rows.borrow_mut().push(row);
+            }
+        }
+    });
+}
+
+fn check_and_track_running(
+    root: &crate::config::AppRoot,
+    game: &crate::config::Game,
+    running: &Running,
+) -> bool {
+    let key_str = game.exe.to_string_lossy().into_owned();
+    if running.borrow().contains_key(&key_str) {
+        return true;
+    }
+    let pfx_dir = root.game_prefix(&game.exe);
+    if pfx_dir.exists() && crate::prefix::game_process_running(&pfx_dir, &game.exe) {
+        running.borrow_mut().insert(
+            key_str,
+            (
+                0,
+                None,
+                std::time::Instant::now() - std::time::Duration::from_secs(30),
+            ),
+        );
+        true
+    } else {
+        false
+    }
+}
+
+fn make_grid_card(
+    game: &crate::config::Game,
+    root: &crate::config::AppRoot,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    list: &ListBox,
+    status: &Label,
+    rows: &Rows,
+    running: &Running,
+) -> GtkBox {
+    let is_running = check_and_track_running(root, game, running);
+
+    let on_refresh: Rc<dyn Fn()> = {
+        let (l, g, r, st, rw, rn) = (
+            list.clone(),
+            games.clone(),
+            root.clone(),
+            status.clone(),
+            rows.clone(),
+            running.clone(),
+        );
+        Rc::new(move || refresh(&l, &g, &r, &st, &rw, &rn))
+    };
+
+    let on_launch = {
+        let (r, g0, st, g2, rn, on_st) = (
+            root.clone(),
+            game.clone(),
+            status.clone(),
+            games.clone(),
+            running.clone(),
+            on_refresh.clone(),
+        );
+        Box::new(move |sel_proton: Option<PathBuf>, sel_trainer: Option<PathBuf>| {
+            prelaunch_direct(
+                &r,
+                &g0,
+                sel_proton,
+                sel_trainer,
+                &st,
+                &g2,
+                &rn,
+                false,
+                on_st.clone(),
+            );
+        })
+    };
+
+    let on_launch_wemod = {
+        let (r, g0, st, g2, rn, on_st) = (
+            root.clone(),
+            game.clone(),
+            status.clone(),
+            games.clone(),
+            running.clone(),
+            on_refresh.clone(),
+        );
+        Box::new(move |sel_proton: Option<PathBuf>, btn: &Button| {
+            if crate::wemod::is_installed(&r) {
+                prelaunch_direct(
+                    &r,
+                    &g0,
+                    sel_proton,
+                    None,
+                    &st,
+                    &g2,
+                    &rn,
+                    true,
+                    on_st.clone(),
+                );
+            } else {
+                let parent_win = btn.root().and_then(|rt| rt.downcast::<Window>().ok());
+                crate::ui_wemod::open_wemod_missing_dialog(
+                    parent_win.as_ref(),
+                    &r,
+                    &g0.name,
+                    &st,
+                    on_st.clone(),
+                    None,
+                );
+            }
+        })
+    };
+
+    let on_stop = {
+        let (r, g0, st, rn, on_st) = (
+            root.clone(),
+            game.clone(),
+            status.clone(),
+            running.clone(),
+            on_refresh.clone(),
+        );
+        Box::new(move || {
+            let pfx = r.game_prefix(&g0.exe);
+            let key = g0.exe.to_string_lossy().into_owned();
+            if let Some((gpid, tpid, _)) = rn.borrow_mut().remove(&key) {
+                crate::prefix::stop_prefix(&pfx, g0.proton.as_deref().map(std::path::Path::new));
+                if gpid > 0 {
+                    crate::prefix::stop(gpid);
+                }
+                if let Some(tp) = tpid {
+                    crate::prefix::stop(tp);
+                }
+            } else {
+                crate::prefix::stop_prefix(&pfx, g0.proton.as_deref().map(std::path::Path::new));
+            }
+            st.set_label(&format!("« {} » arrêté.", g0.name));
+            (on_st)();
+        })
+    };
+
+    let on_info: Rc<dyn Fn()> = {
+        let (r, g0, on_ref) = (root.clone(), game.clone(), on_refresh.clone());
+        Rc::new(move || {
+            let cb = on_ref.clone();
+            crate::ui_metadata::open_info_window(&r, &g0, move || (cb)());
+        })
+    };
+
+    let on_edit = {
+        let (r, g0, g2, l2, st, rw, rn) = (
+            root.clone(),
+            game.clone(),
+            games.clone(),
+            list.clone(),
+            status.clone(),
+            rows.clone(),
+            running.clone(),
+        );
+        Box::new(move || open_edit_game_window(&r, &g0, &g2, &l2, &st, &rw, &rn))
+    };
+
+    let on_download_trainer = {
+        let r = root.clone();
+        let n = game.name.clone();
+        let key = root.resolve_game_key(&game.exe);
+        let (st, l2, g2, rw, rn) = (
+            status.clone(),
+            list.clone(),
+            games.clone(),
+            rows.clone(),
+            running.clone(),
+        );
+        Box::new(move |btn: &Button| {
+            btn.set_sensitive(false);
+            st.set_label(&format!(
+                "Téléchargement du trainer FLiNG pour « {} » en cours…",
+                n
+            ));
+            spawn_trainer_download(
+                r.clone(),
+                key.clone(),
+                n.clone(),
+                l2.clone(),
+                g2.clone(),
+                st.clone(),
+                rw.clone(),
+                rn.clone(),
+                Some(btn.clone()),
+            );
+        })
+    };
+
+    let on_find_trainer = {
+        let (r, g0, g2, l2, st, rw, rn) = (
+            root.clone(),
+            game.clone(),
+            games.clone(),
+            list.clone(),
+            status.clone(),
+            rows.clone(),
+            running.clone(),
+        );
+        Box::new(move || open_trainer_search_window(&r, &g0, &g2, &l2, &st, &rw, &rn))
+    };
+
+    let on_sync = {
+        let (r, g0, g2, l2, st, rw, rn) = (
+            root.clone(),
+            game.clone(),
+            games.clone(),
+            list.clone(),
+            status.clone(),
+            rows.clone(),
+            running.clone(),
+        );
+        Box::new(move || open_sync_window(&r, &g0, &g2, &l2, &st, &rw, &rn))
+    };
+
+    let on_log = {
+        let (r, g0) = (root.clone(), game.clone());
+        Box::new(move || open_log_window(&r, &g0))
+    };
+
+    let on_launch_opts = {
+        let (r, g0, g2, l2, st, rw, rn) = (
+            root.clone(),
+            game.clone(),
+            games.clone(),
+            list.clone(),
+            status.clone(),
+            rows.clone(),
+            running.clone(),
+        );
+        Box::new(move || open_launch_options_window(&r, &g0, &g2, &l2, &st, &rw, &rn))
+    };
+
+    let on_remove = {
+        let (r, g0, g2, st, l2, rw, rn) = (
+            root.clone(),
+            game.clone(),
+            games.clone(),
+            status.clone(),
+            list.clone(),
+            rows.clone(),
+            running.clone(),
+        );
+        Box::new(move || {
+            let key = g0.exe.to_string_lossy().into_owned();
+            let pfx = r.game_prefix(&g0.exe);
+            if let Some((gpid, tpid, _)) = rn.borrow_mut().remove(&key) {
+                crate::prefix::stop_prefix(&pfx, g0.proton.as_deref().map(std::path::Path::new));
+                if gpid > 0 {
+                    crate::prefix::stop(gpid);
+                }
+                if let Some(tp) = tpid {
+                    crate::prefix::stop(tp);
+                }
+            }
+            {
+                let mut gb = g2.borrow_mut();
+                if let Some(pos) = (0..gb.games.len())
+                    .rev()
+                    .find(|i| gb.games[*i].exe == g0.exe)
+                {
+                    let _ = gb.remove(pos);
+                    let _ = gb.save(&r);
+                }
+            }
+            st.set_label("Jeu retiré de la liste.");
+            refresh(&l2, &g2, &r, &st, &rw, &rn);
+        })
+    };
+
+    crate::ui_grid::build_grid_card(
+        game,
+        root,
+        is_running,
+        crate::ui_grid::GridCardActions {
+            on_launch,
+            on_launch_wemod,
+            on_stop,
+            on_info,
+            on_edit,
+            on_download_trainer,
+            on_find_trainer,
+            on_sync,
+            on_log,
+            on_launch_opts,
+            on_remove,
+            on_refresh,
+        },
+    )
 }
 
 /// Ligne = nom + chemin + menu Proton + menu Trainer (si plusieurs) +
@@ -1210,23 +1752,7 @@ fn game_row(
     rows: &Rows,
     running: &Running,
 ) -> GtkBox {
-    let key_str = game.exe.to_string_lossy().into_owned();
-    let pfx_dir = root.game_prefix(&game.exe);
-    let is_running = if running.borrow().contains_key(&key_str) {
-        true
-    } else if pfx_dir.exists() && crate::prefix::game_process_running(&pfx_dir, &game.exe) {
-        running.borrow_mut().insert(
-            key_str.clone(),
-            (
-                0,
-                None,
-                std::time::Instant::now() - std::time::Duration::from_secs(30),
-            ),
-        );
-        true
-    } else {
-        false
-    };
+    let is_running = check_and_track_running(root, game, running);
 
     let row = GtkBox::new(Orientation::Horizontal, 12);
     row.add_css_class("game-card");
@@ -2319,6 +2845,79 @@ fn prelaunch(
     );
 }
 
+/// Variante directe de `prelaunch` utilisée par les cartes de la vue Grille.
+#[allow(clippy::too_many_arguments)]
+fn prelaunch_direct(
+    root: &crate::config::AppRoot,
+    game0: &crate::config::Game,
+    sel_proton: Option<PathBuf>,
+    sel_trainer: Option<PathBuf>,
+    status: &Label,
+    games: &Rc<RefCell<crate::config::GameList>>,
+    running: &Running,
+    we_mod: bool,
+    on_state_change: Rc<dyn Fn()>,
+) {
+    let mut g = game0.clone();
+    g.proton = sel_proton.map(|p| p.to_string_lossy().into_owned());
+    let saved_proton = games
+        .borrow()
+        .games
+        .iter()
+        .find(|x| x.exe == g.exe)
+        .and_then(|x| x.proton.clone());
+    let trainers_vec: Vec<PathBuf> = sel_trainer.into_iter().collect();
+    let prefix_dir = root.game_prefix(&g.exe);
+    if saved_proton != g.proton
+        && prefix_dir.exists()
+        && !crate::prefix::game_process_running(&prefix_dir, &g.exe)
+    {
+        let label_of = |s: Option<&String>| -> String {
+            match s {
+                Some(p) => std::path::Path::new(p)
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| p.clone()),
+                None => "auto (détection)".to_string(),
+            }
+        };
+        let (r, g3, st, g2, rn, trs, pdir_arg, on_st) = (
+            root.clone(),
+            g.clone(),
+            status.clone(),
+            games.clone(),
+            running.clone(),
+            trainers_vec,
+            prefix_dir.clone(),
+            on_state_change,
+        );
+        open_proton_clean_confirm(
+            &g.name,
+            &pdir_arg,
+            &label_of(saved_proton.as_ref()),
+            &label_of(g.proton.as_ref()),
+            move || {
+                let _ = backup_prefix_saves(&r, &g3, &prefix_dir);
+                let _ = std::fs::remove_dir_all(&prefix_dir);
+                steam_gate_then_launch(&r, &g3, &st, &g2, &rn, &None, &trs, we_mod, on_st.clone());
+            },
+            move || {},
+        );
+        return;
+    }
+    steam_gate_then_launch(
+        root,
+        &g,
+        status,
+        games,
+        running,
+        &None,
+        &trainers_vec,
+        we_mod,
+        on_state_change,
+    );
+}
+
 /// Jeu Steam sans client Steam lancé → avertissement (risque de blocage avant
 /// le menu principal) ; puis lancement effectif, en mode normal ou WeMod.
 #[allow(clippy::too_many_arguments)]
@@ -2414,7 +3013,8 @@ fn launch_game(
             let sel = trainer_combo
                 .as_ref()
                 .and_then(|c| trainers.get(c.selected() as usize))
-                .cloned();
+                .cloned()
+                .or_else(|| (trainers.len() == 1).then(|| trainers[0].clone()));
             let has_trainer = sel.is_some()
                 || crate::trainer::find_latest_trainer(root, &game.exe).is_some();
             let key = game.exe.to_string_lossy().into_owned();

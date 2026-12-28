@@ -39,6 +39,12 @@ pub fn cover_path(root: &AppRoot, exe: &Path) -> PathBuf {
     metadata_dir(root).join(format!("{}.jpg", root.resolve_game_key(exe)))
 }
 
+/// Affiche verticale haute résolution (`600x900` format boîte Steam Deck / Big Picture)
+/// mise en cache localement pour le mode Grille.
+pub fn poster_path(root: &AppRoot, exe: &Path) -> PathBuf {
+    metadata_dir(root).join(format!("{}_poster.jpg", root.resolve_game_key(exe)))
+}
+
 pub fn load_cached(root: &AppRoot, exe: &Path) -> Option<GameMetadata> {
     let raw = std::fs::read_to_string(metadata_path(root, exe)).ok()?;
     serde_json::from_str::<GameMetadata>(&raw).ok()
@@ -75,6 +81,8 @@ pub fn fetch_for_game(root: &AppRoot, game: &Game) -> Result<GameMetadata> {
             if !download_image(primary, &cover_dst) && primary != fallback {
                 let _ = download_image(&fallback, &cover_dst);
             }
+            let poster_url = format!("{STEAM_HEADER_BASE}/{appid}/library_600x900.jpg");
+            let _ = download_image(&poster_url, &poster_path(root, &game.exe));
             save_cached(root, &game.exe, &meta)?;
             return Ok(meta);
         }
@@ -87,6 +95,23 @@ pub fn fetch_for_game(root: &AppRoot, game: &Game) -> Result<GameMetadata> {
         return Ok(meta);
     }
     anyhow::bail!("Aucune métadonnée trouvée sur Steam ou GOG pour « {} »", game.name)
+}
+
+/// Télécharge l'affiche verticale `600x900` si elle n'est pas encore en cache
+/// (utile notamment pour les jeux dont `<key>.json` existait déjà).
+pub fn fetch_poster_if_missing(root: &AppRoot, game: &Game) -> bool {
+    let dst = poster_path(root, &game.exe);
+    if dst.is_file() {
+        return true;
+    }
+    let appid = load_cached(root, &game.exe)
+        .and_then(|m| m.steam_appid)
+        .or_else(|| resolve_steam_appid(&game.exe, &game.name));
+    let Some(appid) = appid else {
+        return false;
+    };
+    let url = format!("{STEAM_HEADER_BASE}/{appid}/library_600x900.jpg");
+    download_image(&url, &dst)
 }
 
 /// Détecte l'AppID Steam exact via `steam_appid.txt`, `appmanifest_*.acf` ou recherche par titre.

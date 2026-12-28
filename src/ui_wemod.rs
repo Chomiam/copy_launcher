@@ -1,12 +1,13 @@
 // ============================================================================
-// ui_wemod.rs — thème CSS moderne de Copy Launcher + bannière, popups de
-//   progression et carte de gestion WeMod dans « Dépendances ».
+// ui_wemod.rs — thème CSS moderne de Copy Launcher (Grille + Liste) + bannière,
+//   popups de progression annulables et carte WeMod sans destruction de widgets.
 // ============================================================================
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Once;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use gtk4::prelude::*;
@@ -18,24 +19,88 @@ use gtk4::{
 use crate::config::AppRoot;
 use crate::wemod::{self, WemodInstallEvent};
 
+static WEMOD_INSTALLING: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
     static WEMOD_BANNER: RefCell<Option<gtk4::glib::WeakRef<GtkBox>>> = const { RefCell::new(None) };
+    static ACTIVE_INSTALL_WIN: RefCell<Option<gtk4::glib::WeakRef<Window>>> = const { RefCell::new(None) };
 }
 
 const APP_CSS: &str = r#"
 .toolbar-box {
-    background-color: alpha(currentColor, 0.04);
+    background-color: alpha(currentColor, 0.045);
     border: 1px solid alpha(currentColor, 0.10);
     border-radius: 14px;
     padding: 10px 14px;
 }
 
+.subbar-box {
+    padding: 2px 4px;
+}
+
 .app-title {
-    font-size: 1.22em;
+    font-size: 1.24em;
     font-weight: 800;
     letter-spacing: 0.2px;
 }
 
+.stats-pill {
+    background-color: alpha(currentColor, 0.06);
+    border: 1px solid alpha(currentColor, 0.10);
+    border-radius: 999px;
+    padding: 5px 13px;
+    font-size: 0.88em;
+    font-weight: 600;
+}
+
+.stats-pill-active {
+    background-color: rgba(46, 194, 126, 0.15);
+    border-color: rgba(46, 194, 126, 0.45);
+    color: #26a269;
+}
+
+.filter-entry {
+    border-radius: 999px;
+    padding: 2px 10px;
+    min-width: 240px;
+}
+
+.view-switcher {
+    background-color: alpha(currentColor, 0.055);
+    border: 1px solid alpha(currentColor, 0.12);
+    border-radius: 11px;
+    padding: 3px;
+}
+
+button.view-toggle-btn {
+    background-image: none;
+    background-color: transparent;
+    border: none;
+    border-radius: 8px;
+    padding: 5px 11px;
+    box-shadow: none;
+    opacity: 0.72;
+}
+
+button.view-toggle-btn:hover {
+    background-color: alpha(currentColor, 0.07);
+    opacity: 0.95;
+}
+
+button.view-toggle-active {
+    background-image: linear-gradient(180deg, #3584e4 0%, #1c68c7 100%);
+    background-color: #1c71d8;
+    color: #ffffff;
+    opacity: 1.0;
+    box-shadow: 0 2px 5px rgba(28, 113, 216, 0.28);
+}
+
+button.view-toggle-active label,
+button.view-toggle-active image {
+    color: #ffffff;
+}
+
+/* ==================== VUE LISTE ==================== */
 list.games-list {
     background-color: transparent;
 }
@@ -62,18 +127,18 @@ list.games-list > row:selected {
 
 .game-card:hover {
     background-color: alpha(currentColor, 0.068);
-    border-color: alpha(currentColor, 0.20);
-    box-shadow: 0 3px 10px rgba(0, 0, 0, 0.10);
+    border-color: alpha(currentColor, 0.21);
+    box-shadow: 0 4px 12px rgba(0, 0, 0, 0.11);
 }
 
 .game-card-running {
     background-color: rgba(46, 194, 126, 0.07);
-    border-color: rgba(46, 194, 126, 0.48);
+    border-color: rgba(46, 194, 126, 0.50);
 }
 
 .game-card-running:hover {
     background-color: rgba(46, 194, 126, 0.11);
-    border-color: rgba(46, 194, 126, 0.65);
+    border-color: rgba(46, 194, 126, 0.68);
 }
 
 .game-title {
@@ -81,6 +146,210 @@ list.games-list > row:selected {
     font-weight: 700;
 }
 
+/* ==================== VUE GRILLE (JAQUETTES) ==================== */
+flowbox.games-grid {
+    background-color: transparent;
+}
+
+flowbox.games-grid > flowboxchild {
+    background-color: transparent;
+    border: none;
+    padding: 6px;
+    border-radius: 18px;
+}
+
+flowbox.games-grid > flowboxchild:selected,
+flowbox.games-grid > flowboxchild:focus {
+    background-color: transparent;
+    outline: none;
+}
+
+.grid-card {
+    background-color: alpha(currentColor, 0.048);
+    border: 1px solid alpha(currentColor, 0.12);
+    border-radius: 16px;
+    box-shadow: 0 4px 14px rgba(0, 0, 0, 0.12);
+    transition: background-color 160ms ease, border-color 160ms ease, box-shadow 160ms ease;
+}
+
+.grid-card:hover {
+    background-color: alpha(currentColor, 0.078);
+    border-color: rgba(53, 132, 228, 0.52);
+    box-shadow: 0 10px 24px rgba(0, 0, 0, 0.22);
+}
+
+.grid-card-running {
+    border-color: rgba(46, 194, 126, 0.72);
+    background-color: rgba(46, 194, 126, 0.08);
+    box-shadow: 0 6px 20px rgba(46, 194, 126, 0.22);
+}
+
+.grid-card-running:hover {
+    border-color: #2ec27e;
+    box-shadow: 0 10px 26px rgba(46, 194, 126, 0.32);
+}
+
+.grid-poster-wrap {
+    border-top-left-radius: 15px;
+    border-top-right-radius: 15px;
+    background-color: rgba(0, 0, 0, 0.18);
+}
+
+.grid-card-title {
+    font-size: 1.02em;
+    font-weight: 800;
+}
+
+.grid-card-sub {
+    font-size: 0.80em;
+    opacity: 0.68;
+}
+
+.poster-badge-running {
+    background-image: linear-gradient(135deg, #2ec27e 0%, #1f965c 100%);
+    color: #ffffff;
+    border-radius: 999px;
+    padding: 3px 9px;
+    font-size: 0.74em;
+    font-weight: 800;
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.38);
+}
+
+.poster-badge-trainer {
+    background-color: rgba(18, 22, 30, 0.78);
+    color: #f6f8fa;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 999px;
+    padding: 3px 8px;
+    font-size: 0.73em;
+    font-weight: 700;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+.poster-badge-score-gold {
+    background-color: rgba(20, 26, 22, 0.82);
+    color: #57e389;
+    border: 1px solid rgba(87, 227, 137, 0.45);
+    border-radius: 999px;
+    padding: 3px 8px;
+    font-size: 0.75em;
+    font-weight: 800;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+.poster-badge-score-mid {
+    background-color: rgba(26, 24, 18, 0.82);
+    color: #f8e45c;
+    border: 1px solid rgba(248, 228, 92, 0.40);
+    border-radius: 999px;
+    padding: 3px 8px;
+    font-size: 0.75em;
+    font-weight: 800;
+    box-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
+}
+
+.monogram-grad-0 { background-image: linear-gradient(145deg, #1e3c72 0%, #2a5298 100%); }
+.monogram-grad-1 { background-image: linear-gradient(145deg, #134e5e 0%, #26a269 100%); }
+.monogram-grad-2 { background-image: linear-gradient(145deg, #42275a 0%, #734b6d 100%); }
+.monogram-grad-3 { background-image: linear-gradient(145deg, #2c3e50 0%, #3498db 100%); }
+.monogram-grad-4 { background-image: linear-gradient(145deg, #3a1c71 0%, #d76d77 100%); }
+.monogram-grad-5 { background-image: linear-gradient(145deg, #0f2027 0%, #2c5364 100%); }
+
+.monogram-letters {
+    color: rgba(255, 255, 255, 0.92);
+    font-size: 2.6em;
+    font-weight: 900;
+    letter-spacing: 2px;
+}
+
+.monogram-caption {
+    color: rgba(255, 255, 255, 0.72);
+    font-size: 0.84em;
+    font-weight: 600;
+}
+
+/* Boutons icônes simplifiés sous chaque jaquette en mode Grille */
+button.grid-btn-play-green {
+    background-image: linear-gradient(180deg, #2ec27e 0%, #20975f 100%);
+    background-color: #26a269;
+    color: #ffffff;
+    border: 1px solid #1a7f4f;
+    border-radius: 10px;
+    padding: 7px 10px;
+    box-shadow: 0 2px 6px rgba(38, 162, 105, 0.30);
+}
+
+button.grid-btn-play-green image,
+button.grid-btn-play-green label {
+    color: #ffffff;
+    font-weight: 800;
+}
+
+button.grid-btn-play-green:hover {
+    background-image: linear-gradient(180deg, #3ad68e 0%, #26ad6e 100%);
+    box-shadow: 0 4px 10px rgba(38, 162, 105, 0.42);
+}
+
+button.grid-btn-wemod-blue {
+    background-image: linear-gradient(180deg, #3584e4 0%, #1b65c2 100%);
+    background-color: #1c71d8;
+    color: #ffffff;
+    border: 1px solid #15539e;
+    border-radius: 10px;
+    padding: 7px 10px;
+    box-shadow: 0 2px 6px rgba(28, 113, 216, 0.30);
+}
+
+button.grid-btn-wemod-blue image,
+button.grid-btn-wemod-blue label {
+    color: #ffffff;
+    font-weight: 800;
+}
+
+button.grid-btn-wemod-blue:hover {
+    background-image: linear-gradient(180deg, #4b96f1 0%, #2273d8 100%);
+    box-shadow: 0 4px 10px rgba(28, 113, 216, 0.42);
+}
+
+button.grid-btn-stop-red {
+    background-image: linear-gradient(180deg, #e01b24 0%, #b5131b 100%);
+    background-color: #c01c28;
+    color: #ffffff;
+    border: 1px solid #961016;
+    border-radius: 10px;
+    padding: 7px 10px;
+    box-shadow: 0 2px 6px rgba(192, 28, 40, 0.30);
+}
+
+button.grid-btn-stop-red image,
+button.grid-btn-stop-red label {
+    color: #ffffff;
+    font-weight: 800;
+}
+
+button.grid-btn-stop-red:hover {
+    background-image: linear-gradient(180deg, #ef363e 0%, #c91922 100%);
+}
+
+menubutton.grid-btn-chevron > button {
+    border-radius: 10px;
+    padding: 7px 9px;
+    background-color: alpha(currentColor, 0.06);
+    border: 1px solid alpha(currentColor, 0.14);
+}
+
+menubutton.grid-btn-chevron > button:hover {
+    background-color: alpha(currentColor, 0.12);
+}
+
+.empty-hero {
+    background-color: alpha(currentColor, 0.035);
+    border: 1px dashed alpha(currentColor, 0.18);
+    border-radius: 18px;
+    padding: 36px 28px;
+}
+
+/* ==================== BOUTONS COMMUNS & WEMOD ==================== */
 .field-caption {
     font-size: 0.80em;
     font-weight: 600;
@@ -108,7 +377,8 @@ button.btn-launch-green {
     box-shadow: 0 2px 5px rgba(38, 162, 105, 0.26);
 }
 
-button.btn-launch-green label {
+button.btn-launch-green label,
+button.btn-launch-green image {
     color: #ffffff;
     font-weight: 700;
 }
@@ -134,7 +404,8 @@ button.btn-wemod-blue {
     box-shadow: 0 2px 5px rgba(28, 113, 216, 0.26);
 }
 
-button.btn-wemod-blue label {
+button.btn-wemod-blue label,
+button.btn-wemod-blue image {
     color: #ffffff;
     font-weight: 700;
 }
@@ -160,7 +431,8 @@ button.btn-stop-red {
     box-shadow: 0 2px 5px rgba(192, 28, 40, 0.28);
 }
 
-button.btn-stop-red label {
+button.btn-stop-red label,
+button.btn-stop-red image {
     color: #ffffff;
     font-weight: 700;
 }
@@ -260,7 +532,7 @@ pub fn build_wemod_banner(
     title.add_css_class("wemod-banner-title");
 
     let sub = Label::new(Some(
-        "Pour utiliser le bouton bleu « Lancer avec WeMod » sur vos jeux, installez WeMod en un clic (vous pourrez aussi le gérer ou le désinstaller dans « Dépendances »).",
+        "Installez WeMod en un clic pour utiliser le bouton bleu WeMod sur vos jeux (gestion et désinstallation dans « ⚙ Dépendances »).",
     ));
     sub.set_xalign(0.0);
     sub.set_wrap(true);
@@ -297,8 +569,7 @@ pub fn build_wemod_banner(
     banner
 }
 
-/// Met immédiatement à jour la visibilité de la bannière WeMod principale
-/// (masquée dès que WeMod est installé, réaffichée s'il est désinstallé).
+/// Met immédiatement à jour la visibilité de la bannière WeMod principale.
 pub fn sync_wemod_banner(root: &AppRoot) {
     let should_show = !wemod::is_installed(root);
     WEMOD_BANNER.with(|slot| {
@@ -310,9 +581,7 @@ pub fn sync_wemod_banner(root: &AppRoot) {
     });
 }
 
-/// Synchronise la visibilité de la bannière `wemod-banner` présente dans le
-/// conteneur principal à partir de l'état réel de `wemod::is_installed(root)`.
-/// Parcourt tous les ancêtres (car `ScrolledWindow` intercale un `GtkViewport`).
+/// Synchronise la visibilité de la bannière `wemod-banner` présente dans le conteneur principal.
 pub fn sync_banner_from_list(list: &gtk4::ListBox, root: &AppRoot) {
     sync_wemod_banner(root);
     let should_show = !wemod::is_installed(root);
@@ -330,8 +599,8 @@ pub fn sync_banner_from_list(list: &gtk4::ListBox, root: &AppRoot) {
     }
 }
 
-/// Dialogue d'avertissement affiché quand l'utilisateur clique sur
-/// « Lancer avec WeMod » alors que WeMod n'est pas installé.
+/// Dialogue d'avertissement affiché quand l'utilisateur clique sur le bouton bleu WeMod
+/// alors que WeMod n'est pas encore installé.
 pub fn open_wemod_missing_dialog(
     parent: Option<&Window>,
     root: &AppRoot,
@@ -372,7 +641,7 @@ pub fn open_wemod_missing_dialog(
     content.append(&msg);
 
     let note = Label::new(Some(
-        "Astuce : une fois installé, vous retrouverez son emplacement exact et l'option de désinstallation dans le bouton « Dépendances ».",
+        "Astuce : une fois installé, vous retrouverez son emplacement exact et l'option de désinstallation dans « ⚙ Dépendances ».",
     ));
     note.set_xalign(0.0);
     note.set_wrap(true);
@@ -400,7 +669,20 @@ pub fn open_wemod_missing_dialog(
         let after = on_launch_after.clone();
         move |_| {
             w.close();
-            open_wemod_install_popup(parent_opt.as_ref(), &r, &st, cb.clone(), after.clone());
+            let p_clone = parent_opt.clone();
+            let r_clone = r.clone();
+            let st_clone = st.clone();
+            let cb_clone = cb.clone();
+            let after_clone = after.clone();
+            gtk4::glib::idle_add_local_once(move || {
+                open_wemod_install_popup(
+                    p_clone.as_ref(),
+                    &r_clone,
+                    &st_clone,
+                    cb_clone,
+                    after_clone,
+                );
+            });
         }
     });
 
@@ -412,8 +694,8 @@ pub fn open_wemod_missing_dialog(
     win.present();
 }
 
-/// Popup modale d'installation de WeMod avec barre de progression en temps réel
-/// (Mo téléchargés / Mo totaux, pourcentage, extraction et configuration).
+/// Popup modale d'installation de WeMod avec barre de progression en temps réel,
+/// protection anti-double lancement et bouton d'annulation propre.
 pub fn open_wemod_install_popup(
     parent: Option<&Window>,
     root: &AppRoot,
@@ -431,6 +713,21 @@ pub fn open_wemod_install_popup(
         return;
     }
 
+    // Garde-fou anti-double installation concurrente
+    if WEMOD_INSTALLING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        ACTIVE_INSTALL_WIN.with(|slot| {
+            if let Some(weak) = slot.borrow().as_ref()
+                && let Some(existing) = weak.upgrade()
+            {
+                existing.present();
+            }
+        });
+        return;
+    }
+
     let win = Window::builder()
         .title("Installation de WeMod")
         .modal(true)
@@ -441,13 +738,22 @@ pub fn open_wemod_install_popup(
         win.set_transient_for(Some(p));
     }
 
+    ACTIVE_INSTALL_WIN.with(|slot| {
+        *slot.borrow_mut() = Some(win.downgrade());
+    });
+
+    let cancel_flag = Arc::new(AtomicBool::new(false));
     let busy = Rc::new(Cell::new(true));
     let closed = Rc::new(Cell::new(false));
+
     win.connect_close_request({
         let busy = busy.clone();
         let closed = closed.clone();
+        let cancel_flag = cancel_flag.clone();
         move |_| {
             if busy.get() {
+                // Un clic sur la croix pendant le téléchargement déclenche une annulation propre
+                cancel_flag.store(true, Ordering::Relaxed);
                 gtk4::glib::Propagation::Stop
             } else {
                 closed.set(true);
@@ -485,9 +791,9 @@ pub fn open_wemod_install_popup(
 
     let pb = ProgressBar::new();
     pb.set_show_text(true);
-    pb.set_pulse_step(0.07);
+    pb.set_pulse_step(0.06);
     pb.set_fraction(0.01);
-    pb.set_text(Some("0 %"));
+    pb.set_text(Some("1 %"));
     pb.add_css_class("wemod-progress");
 
     let detail_lbl = Label::new(Some("Connexion au serveur officiel WeMod…"));
@@ -511,16 +817,58 @@ pub fn open_wemod_install_popup(
     let actions = GtkBox::new(Orientation::Horizontal, 10);
     actions.set_halign(Align::End);
 
-    let close_btn = Button::with_label("Installation en cours…");
-    close_btn.set_sensitive(false);
-    close_btn.connect_clicked({
-        let w = win.clone();
-        let closed = closed.clone();
-        move |_| {
-            closed.set(true);
-            w.close();
+    let cancel_btn = Button::with_label("Annuler");
+    cancel_btn.connect_clicked({
+        let cf = cancel_flag.clone();
+        let st = stage_lbl.clone();
+        move |btn| {
+            btn.set_sensitive(false);
+            btn.set_label("Annulation…");
+            st.set_label("Annulation en cours…");
+            cf.store(true, Ordering::Relaxed);
         }
     });
+
+    let close_btn = Button::with_label("✓ Terminer");
+    close_btn.add_css_class("btn-launch-green");
+    close_btn.set_visible(false);
+
+    let finalized = Rc::new(Cell::new(false));
+    let finish_and_notify: Rc<dyn Fn()> = {
+        let w = win.clone();
+        let closed = closed.clone();
+        let finalized = finalized.clone();
+        let cb = on_changed.clone();
+        let after = after_install.clone();
+        let r_done = root.clone();
+        Rc::new(move || {
+            if finalized.replace(true) {
+                return;
+            }
+            if !closed.get() {
+                closed.set(true);
+                w.close();
+            }
+            let cb2 = cb.clone();
+            let after2 = after.clone();
+            let r2 = r_done.clone();
+            // Notifie les fenêtres parentes APRÈS la fermeture de la modale enfant
+            gtk4::glib::idle_add_local_once(move || {
+                sync_wemod_banner(&r2);
+                (cb2)();
+                if let Some(run_after) = &after2 {
+                    (run_after)();
+                }
+            });
+        })
+    };
+
+    close_btn.connect_clicked({
+        let fin = finish_and_notify.clone();
+        move |_| (fin)()
+    });
+
+    actions.append(&cancel_btn);
     actions.append(&close_btn);
     content.append(&actions);
 
@@ -531,14 +879,17 @@ pub fn open_wemod_install_popup(
 
     let (tx, rx) = mpsc::channel::<WemodInstallEvent>();
     let root_thread = root.clone();
+    let cancel_thread = cancel_flag.clone();
     std::thread::spawn(move || {
-        wemod::install_with_progress(&root_thread, tx);
+        wemod::install_with_progress(&root_thread, tx, cancel_thread);
     });
 
     let rx = Rc::new(RefCell::new(rx));
     let st_c = status.clone();
     let win_c = win.clone();
+    let closed_c = closed.clone();
     let root_done = root.clone();
+    let fin_c = finish_and_notify.clone();
     gtk4::glib::timeout_add_local(Duration::from_millis(80), move || {
         loop {
             match rx.borrow_mut().try_recv() {
@@ -564,48 +915,52 @@ pub fn open_wemod_install_popup(
                     }
                 }
                 Ok(WemodInstallEvent::Finished(Ok(exe_path))) => {
+                    WEMOD_INSTALLING.store(false, Ordering::SeqCst);
                     busy.set(false);
+                    cancel_btn.set_visible(false);
+                    close_btn.set_visible(true);
                     pb.set_fraction(1.0);
                     pb.set_text(Some("100 %"));
                     stage_lbl.set_label("✓ WeMod a été installé avec succès !");
                     detail_lbl.set_label(&format!("Installé dans : {}", exe_path.display()));
                     st_c.set_label(&format!("WeMod installé ✓ ({})", exe_path.display()));
-                    close_btn.set_label("✓ Terminer");
-                    close_btn.add_css_class("btn-launch-green");
-                    close_btn.set_sensitive(true);
                     sync_wemod_banner(&root_done);
-                    (on_changed)();
 
-                    let w_auto = win_c.clone();
-                    let closed_auto = closed.clone();
-                    let after_cb = after_install.clone();
-                    gtk4::glib::timeout_add_local(Duration::from_millis(850), move || {
-                        if !closed_auto.get() {
-                            closed_auto.set(true);
-                            w_auto.close();
-                        }
-                        if let Some(run_after) = &after_cb {
-                            (run_after)();
-                        }
+                    let fin_auto = fin_c.clone();
+                    gtk4::glib::timeout_add_local(Duration::from_millis(700), move || {
+                        (fin_auto)();
                         gtk4::glib::ControlFlow::Break
                     });
                     return gtk4::glib::ControlFlow::Break;
                 }
                 Ok(WemodInstallEvent::Finished(Err(err))) => {
+                    WEMOD_INSTALLING.store(false, Ordering::SeqCst);
                     busy.set(false);
-                    stage_lbl.set_label("⚠ Échec de l'installation de WeMod");
-                    err_lbl.set_label(&format!("Détail : {err}"));
-                    err_lbl.set_visible(true);
-                    st_c.set_label(&format!("Installation de WeMod : échec — {err}"));
-                    close_btn.set_label("Fermer");
-                    close_btn.set_sensitive(true);
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        st_c.set_label("Installation de WeMod annulée.");
+                        if !closed_c.get() {
+                            closed_c.set(true);
+                            win_c.close();
+                        }
+                    } else {
+                        stage_lbl.set_label("⚠ Échec de l'installation de WeMod");
+                        err_lbl.set_label(&format!("Détail : {err}"));
+                        err_lbl.set_visible(true);
+                        st_c.set_label(&format!("Installation de WeMod : échec — {err}"));
+                        cancel_btn.set_visible(false);
+                        close_btn.set_label("Fermer");
+                        close_btn.remove_css_class("btn-launch-green");
+                        close_btn.set_visible(true);
+                    }
                     return gtk4::glib::ControlFlow::Break;
                 }
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
+                    WEMOD_INSTALLING.store(false, Ordering::SeqCst);
                     busy.set(false);
+                    cancel_btn.set_visible(false);
                     close_btn.set_label("Fermer");
-                    close_btn.set_sensitive(true);
+                    close_btn.set_visible(true);
                     return gtk4::glib::ControlFlow::Break;
                 }
             }
@@ -614,9 +969,8 @@ pub fn open_wemod_install_popup(
     });
 }
 
-/// Section dédiée à WeMod dans la fenêtre « Dépendances » : affiche clairement
-/// si WeMod est installé et à quel endroit exact, avec bouton de désinstallation
-/// (ou d'installation avec barre de progression s'il est absent).
+/// Section dédiée à WeMod dans la fenêtre « Dépendances » : met à jour ses
+/// widgets sur place sans jamais détruire de bouton focalisé dans la modale.
 pub fn build_deps_wemod_section(
     deps_win: &Window,
     root: &AppRoot,
@@ -626,123 +980,111 @@ pub fn build_deps_wemod_section(
     let container = GtkBox::new(Orientation::Vertical, 8);
     container.add_css_class("deps-card");
 
-    fn populate(
-        container: &GtkBox,
-        deps_win: &Window,
-        root: &AppRoot,
-        status: &Label,
-        on_changed: &Rc<dyn Fn()>,
-    ) {
-        while let Some(child) = container.first_child() {
-            container.remove(&child);
-        }
+    let top = GtkBox::new(Orientation::Horizontal, 12);
+    let info_col = GtkBox::new(Orientation::Vertical, 4);
+    info_col.set_hexpand(true);
 
-        let top = GtkBox::new(Orientation::Horizontal, 10);
-        let info_col = GtkBox::new(Orientation::Vertical, 4);
-        info_col.set_hexpand(true);
+    let title_lbl = Label::new(None);
+    title_lbl.set_xalign(0.0);
 
-        if wemod::is_installed(root) {
-            let exe = wemod::pick_exe(root);
-            let title = Label::new(Some("✓ WeMod est installé"));
-            title.set_xalign(0.0);
-            title.add_css_class("wemod-ok-title");
+    let loc_lbl = Label::new(None);
+    loc_lbl.set_xalign(0.0);
+    loc_lbl.set_wrap(true);
+    loc_lbl.set_selectable(true);
+    loc_lbl.add_css_class("dim-label");
 
-            let loc = Label::new(Some(&format!("Emplacement : {}", exe.display())));
-            loc.set_xalign(0.0);
-            loc.set_wrap(true);
-            loc.set_selectable(true);
-            loc.add_css_class("monospace");
-            loc.add_css_class("dim-label");
+    info_col.append(&title_lbl);
+    info_col.append(&loc_lbl);
 
-            info_col.append(&title);
-            info_col.append(&loc);
+    let inst_btn = Button::with_label("⬇ Installer WeMod");
+    inst_btn.add_css_class("btn-wemod-blue");
+    inst_btn.set_valign(Align::Center);
 
-            let uninst_btn = Button::with_label("🗑 Désinstaller WeMod");
-            uninst_btn.add_css_class("destructive-action");
-            uninst_btn.set_valign(Align::Center);
-            uninst_btn.set_tooltip_text(Some(
-                "Supprime WeMod, ses fichiers binaires et ses données de session",
-            ));
+    let uninst_btn = Button::with_label("🗑 Désinstaller WeMod");
+    uninst_btn.add_css_class("destructive-action");
+    uninst_btn.set_valign(Align::Center);
+    uninst_btn.set_tooltip_text(Some(
+        "Supprime WeMod, ses fichiers binaires et ses données de session",
+    ));
 
-            uninst_btn.connect_clicked({
-                let c = container.clone();
-                let dw = deps_win.clone();
-                let r = root.clone();
-                let st = status.clone();
-                let cb = on_changed.clone();
-                move |btn| {
-                    btn.set_sensitive(false);
-                    match wemod::uninstall(&r) {
-                        Ok(()) => {
-                            st.set_label("WeMod a été désinstallé.");
-                            sync_wemod_banner(&r);
-                            (cb)();
-                            let (c2, dw2, r2, st2, cb2) =
-                                (c.clone(), dw.clone(), r.clone(), st.clone(), cb.clone());
-                            // Décale la reconstruction hors du handler clicked pour ne pas
-                            // détruire `uninst_btn` pendant le dispatch GTK du clic.
-                            gtk4::glib::idle_add_local_once(move || {
-                                populate(&c2, &dw2, &r2, &st2, &cb2);
-                            });
-                        }
-                        Err(e) => {
-                            btn.set_sensitive(true);
-                            st.set_label(&format!("Désinstallation de WeMod : échec — {e:#}"));
-                        }
-                    }
+    top.append(&info_col);
+    top.append(&inst_btn);
+    top.append(&uninst_btn);
+    container.append(&top);
+
+    let refresh_card: Rc<dyn Fn()> = {
+        let r = root.clone();
+        let tl = title_lbl.clone();
+        let ll = loc_lbl.clone();
+        let ib = inst_btn.clone();
+        let ub = uninst_btn.clone();
+        Rc::new(move || {
+            if wemod::is_installed(&r) {
+                let exe = wemod::pick_exe(&r);
+                tl.set_label("✓ WeMod est installé");
+                tl.remove_css_class("wemod-warn-title");
+                tl.add_css_class("wemod-ok-title");
+                ll.set_label(&format!("Emplacement : {}", exe.display()));
+                ll.add_css_class("monospace");
+                ib.set_visible(false);
+                ub.set_visible(true);
+                ub.set_sensitive(true);
+            } else {
+                tl.set_label("⚠ WeMod n'est pas installé");
+                tl.remove_css_class("wemod-ok-title");
+                tl.add_css_class("wemod-warn-title");
+                ll.set_label(&format!(
+                    "Dossier d'installation prévu : {}",
+                    wemod::wemod_bin(&r).display()
+                ));
+                ll.remove_css_class("monospace");
+                ub.set_visible(false);
+                ib.set_visible(true);
+                ib.set_sensitive(true);
+            }
+        })
+    };
+
+    (refresh_card)();
+
+    uninst_btn.connect_clicked({
+        let r = root.clone();
+        let st = status.clone();
+        let cb = on_changed.clone();
+        let rc = refresh_card.clone();
+        move |btn| {
+            btn.set_sensitive(false);
+            match wemod::uninstall(&r) {
+                Ok(()) => {
+                    st.set_label("WeMod a été désinstallé.");
+                    sync_wemod_banner(&r);
+                    (rc)();
+                    (cb)();
                 }
-            });
-
-            top.append(&info_col);
-            top.append(&uninst_btn);
-        } else {
-            let title = Label::new(Some("⚠ WeMod n'est pas installé"));
-            title.set_xalign(0.0);
-            title.add_css_class("wemod-warn-title");
-
-            let loc = Label::new(Some(&format!(
-                "Dossier d'installation prévu : {}",
-                wemod::wemod_bin(root).display()
-            )));
-            loc.set_xalign(0.0);
-            loc.set_wrap(true);
-            loc.set_selectable(true);
-            loc.add_css_class("dim-label");
-
-            info_col.append(&title);
-            info_col.append(&loc);
-
-            let inst_btn = Button::with_label("⬇ Installer WeMod");
-            inst_btn.add_css_class("btn-wemod-blue");
-            inst_btn.set_valign(Align::Center);
-
-            inst_btn.connect_clicked({
-                let c = container.clone();
-                let dw = deps_win.clone();
-                let r = root.clone();
-                let st = status.clone();
-                let cb = on_changed.clone();
-                move |_| {
-                    let c2 = c.clone();
-                    let dw2 = dw.clone();
-                    let r2 = r.clone();
-                    let st2 = st.clone();
-                    let cb2 = cb.clone();
-                    let refresh_both: Rc<dyn Fn()> = Rc::new(move || {
-                        (cb2)();
-                        populate(&c2, &dw2, &r2, &st2, &cb2);
-                    });
-                    open_wemod_install_popup(Some(&dw), &r, &st, refresh_both, None);
+                Err(e) => {
+                    btn.set_sensitive(true);
+                    st.set_label(&format!("Désinstallation de WeMod : échec — {e:#}"));
                 }
-            });
-
-            top.append(&info_col);
-            top.append(&inst_btn);
+            }
         }
+    });
 
-        container.append(&top);
-    }
+    inst_btn.connect_clicked({
+        let dw = deps_win.clone();
+        let r = root.clone();
+        let st = status.clone();
+        let cb = on_changed.clone();
+        let rc = refresh_card.clone();
+        move |_| {
+            let cb2 = cb.clone();
+            let rc2 = rc.clone();
+            let refresh_both: Rc<dyn Fn()> = Rc::new(move || {
+                (rc2)();
+                (cb2)();
+            });
+            open_wemod_install_popup(Some(&dw), &r, &st, refresh_both, None);
+        }
+    });
 
-    populate(&container, deps_win, root, status, &on_changed);
     container
 }

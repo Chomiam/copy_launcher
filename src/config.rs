@@ -88,6 +88,11 @@ impl AppRoot {
                 self.0.join("metadata").join(format!("{new_name}.jpg")),
                 "jaquette",
             ),
+            (
+                self.0.join("metadata").join(format!("{old_name}_poster.jpg")),
+                self.0.join("metadata").join(format!("{new_name}_poster.jpg")),
+                "affiche",
+            ),
         ];
         for (src, dst, label) in moves {
             if !src.exists() || dst.exists() {
@@ -197,10 +202,33 @@ fn atomic_write(path: &Path, content: &str) -> Result<()> {
 // ----------------------------------------------------------------------------
 // Stocké HORS de la racine de données, sinon il se déplacerait avec elle :
 //   $XDG_CONFIG_HOME/copy_launcher/config.json (défaut ~/.config/copy_launcher)
+/// Mode d'affichage de la bibliothèque de jeux (Grille de jaquettes ou Liste détaillée).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ViewMode {
+    #[default]
+    Grid,
+    List,
+}
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     data_root: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    view_mode: Option<ViewMode>,
+}
+
+/// Lit le mode d'affichage sauvegardé par l'utilisateur (par défaut : Grille).
+pub fn load_view_mode() -> ViewMode {
+    load_settings().view_mode.unwrap_or_default()
+}
+
+/// Enregistre le mode d'affichage choisi (Grille ou Liste).
+pub fn save_view_mode(mode: ViewMode) {
+    let mut s = load_settings();
+    s.view_mode = Some(mode);
+    let _ = save_settings(&s);
 }
 
 /// Dossier de configuration de Copy Launcher, hors racine de données :
@@ -236,15 +264,21 @@ fn save_settings(s: &Settings) -> Result<()> {
 }
 
 /// Oublie le dossier choisi : au prochain lancement, détection auto
-/// (~/.copy_launcher ou dossier portable).
+/// (~/.copy_launcher ou dossier portable). Conserve les autres préférences UI.
 pub fn clear_preference() -> Result<()> {
-    if let Some(p) = settings_path() {
-        if p.exists() {
+    let mut s = load_settings();
+    s.data_root = None;
+    if s.view_mode.is_none() {
+        if let Some(p) = settings_path()
+            && p.exists()
+        {
             std::fs::remove_file(&p)
                 .with_context(|| format!("suppression de {}", p.display()))?;
         }
+        Ok(())
+    } else {
+        save_settings(&s)
     }
-    Ok(())
 }
 
 impl AppRoot {

@@ -60,6 +60,15 @@ pub fn uninstall(root: &crate::config::AppRoot) -> Result<()> {
     for name in ["WeMod.nupkg", "wemod.bat"] {
         let _ = std::fs::remove_file(dir.join(name));
     }
+    let _ = std::fs::remove_dir_all(dir.join(".extract"));
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let fnm = e.file_name().to_string_lossy().into_owned();
+            if fnm.starts_with(".dwritecore_") || fnm.ends_with(".tmp") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
     // retire les liens « Roaming/WeMod » créés dans les préfixes
     let prefixes = root.0.join("prefixes");
     if let Ok(rd) = std::fs::read_dir(&prefixes) {
@@ -94,15 +103,20 @@ pub enum WemodInstallEvent {
 }
 
 /// Installe WeMod dans `<programme>/wemod/wemod_bin` en envoyant des événements
-/// de progression en temps réel sur `tx` :
+/// de progression en temps réel sur `tx` et en supportant l'annulation via `cancel` :
 /// 1) copie d'une installation locale existante (`~/wemod-launcher/wemod_data/wemod_bin`) ;
 /// 2) sinon télécharge la dernière release officielle (`RELEASES` wemod.com).
 pub fn install_with_progress(
     root: &crate::config::AppRoot,
     tx: std::sync::mpsc::Sender<WemodInstallEvent>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
 ) {
-    let res = install_inner(root, &tx).map_err(|e| format!("{e:#}"));
+    let res = install_inner(root, &tx, &cancel).map_err(|e| format!("{e:#}"));
     let _ = tx.send(WemodInstallEvent::Finished(res));
+}
+
+fn is_cancelled(cancel: &std::sync::atomic::AtomicBool) -> bool {
+    cancel.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 fn emit_progress(
@@ -121,10 +135,15 @@ fn emit_progress(
 fn install_inner(
     root: &crate::config::AppRoot,
     tx: &std::sync::mpsc::Sender<WemodInstallEvent>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<PathBuf> {
     let dir = wemod_root(root);
     let bin = wemod_bin(root);
     std::fs::create_dir_all(&dir).context("création du dossier wemod/")?;
+
+    if is_cancelled(cancel) {
+        anyhow::bail!("Installation annulée.");
+    }
 
     // 1) installation locale existante (wemod-launcher) — WeMod 11.x fonctionnel
     if let Ok(home) = std::env::var("HOME") {
@@ -134,38 +153,29 @@ fn install_inner(
             emit_progress(
                 tx,
                 "Copie de l'installation WeMod locale détectée…",
-                None,
+                Some(0.35),
                 format!("Source : {}", src.display()),
             );
             if !bin.join("WeMod.exe").is_file() {
                 copy_dir(&src, &bin).context("copie de WeMod depuis ~/wemod-launcher")?;
             }
-            // login WeMod : dossier partagé entre toutes les racines de
-            // données (une session ne doit pas être perdue quand on change de
-            // dossier). Amorcé avec la session la plus récente de la machine.
             let _ = ensure_login_dir(root);
-            emit_progress(
-                tx,
-                "Vérification du composant graphique DWriteCore.dll…",
-                Some(0.92),
-                "Compatibilité rendu Chromium sous Wine/Proton",
-            );
-            ensure_dwritecore(&bin);
+            if !is_cancelled(cancel) {
+                ensure_dwritecore_with_progress(&bin, Some(tx), Some(cancel));
+            }
             emit_progress(tx, "Installation terminée ✓", Some(1.0), "");
             return Ok(pick_exe(root));
         }
     }
 
     // 2) téléchargement de la dernière release (Wand/WeMod 12.x)
-    download_latest(&dir, tx)?;
+    download_latest(&dir, tx, cancel)?;
     let _ = ensure_login_dir(root);
-    emit_progress(
-        tx,
-        "Installation du composant DWriteCore.dll…",
-        Some(0.95),
-        "Correctif de rendu graphique pour Wine / Proton",
-    );
-    ensure_dwritecore(&bin);
+    ensure_dwritecore_with_progress(&bin, Some(tx), Some(cancel));
+    if is_cancelled(cancel) {
+        let _ = std::fs::remove_dir_all(&bin);
+        anyhow::bail!("Installation annulée.");
+    }
     emit_progress(tx, "Installation terminée ✓", Some(1.0), "");
     Ok(pick_exe(root))
 }
@@ -878,10 +888,11 @@ fn curl_to_with_progress(
     dest: &Path,
     expected_size: Option<u64>,
     tx: &std::sync::mpsc::Sender<WemodInstallEvent>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     let _ = std::fs::remove_file(dest);
     let mut child = Command::new("curl")
-        .args(["-fL", "-sS", "--max-time", "900", "-o"])
+        .args(["-fL", "-sS", "--connect-timeout", "15", "--max-time", "900", "-o"])
         .arg(dest)
         .arg(url)
         .stderr(std::process::Stdio::piped())
@@ -889,16 +900,22 @@ fn curl_to_with_progress(
         .context("impossible de lancer curl pour télécharger WeMod")?;
 
     loop {
+        if is_cancelled(cancel) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(dest);
+            anyhow::bail!("Installation annulée.");
+        }
+
         let downloaded = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
         match expected_size.filter(|&tot| tot > 0) {
             Some(total) => {
                 let raw = (downloaded as f64 / total as f64).clamp(0.0, 1.0);
-                // Réserve 0..85 % de la barre totale au téléchargement (~270 Mo)
-                let bar_frac = 0.03 + raw * 0.82;
-                let pct = (raw * 100.0).round() as u32;
+                // Réserve 2..82 % de la barre globale au téléchargement (~260 Mo)
+                let bar_frac = 0.02 + raw * 0.80;
                 emit_progress(
                     tx,
-                    format!("Téléchargement de WeMod… ({pct} %)"),
+                    "Téléchargement de l'archive WeMod…",
                     Some(bar_frac),
                     format!(
                         "{:.1} Mo / {:.1} Mo",
@@ -910,7 +927,7 @@ fn curl_to_with_progress(
             None => {
                 emit_progress(
                     tx,
-                    "Téléchargement de WeMod…",
+                    "Téléchargement de l'archive WeMod…",
                     None,
                     format!("{:.1} Mo téléchargés", downloaded as f64 / 1_048_576.0),
                 );
@@ -946,39 +963,67 @@ fn curl_to_with_progress(
 fn download_latest(
     dir: &Path,
     tx: &std::sync::mpsc::Sender<WemodInstallEvent>,
+    cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<()> {
     emit_progress(
         tx,
         "Récupération des informations de version WeMod…",
         Some(0.02),
-        "api.wemod.com",
+        "Connexion à api.wemod.com…",
     );
     let rel = curl_text("https://api.wemod.com/client/channels/stable/RELEASES")?;
+    if is_cancelled(cancel) {
+        anyhow::bail!("Installation annulée.");
+    }
     let (url, expected_size) =
         parse_releases_entry(&rel).context("URL de téléchargement WeMod introuvable (RELEASES)")?;
     let nupkg = dir.join("WeMod.nupkg");
-    curl_to_with_progress(&url, &nupkg, expected_size, tx)?;
+    curl_to_with_progress(&url, &nupkg, expected_size, tx, cancel)?;
 
-    emit_progress(
-        tx,
-        "Extraction de l'archive WeMod…",
-        Some(0.88),
-        "Décompression des binaires (unzip)…",
-    );
     let tmp = dir.join(".extract");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
-    let st = Command::new("unzip")
+
+    let mut unzip_child = Command::new("unzip")
         .args(["-q", "-o"])
         .arg(&nupkg)
         .arg("lib/*")
         .arg("-d")
         .arg(&tmp)
-        .status()
+        .spawn()
         .context("unzip (WeMod)")?;
-    if !st.success() {
-        anyhow::bail!("unzip a échoué sur {}", nupkg.display());
+
+    let t0 = std::time::Instant::now();
+    loop {
+        if is_cancelled(cancel) {
+            let _ = unzip_child.kill();
+            let _ = unzip_child.wait();
+            let _ = std::fs::remove_dir_all(&tmp);
+            let _ = std::fs::remove_file(&nupkg);
+            anyhow::bail!("Installation annulée.");
+        }
+        let elapsed = t0.elapsed().as_secs_f64();
+        // Progression fluide 83 % -> 93 % pendant la décompression (~312 Mo)
+        let frac = 0.83 + (1.0 - (-elapsed / 3.5).exp()) * 0.10;
+        emit_progress(
+            tx,
+            "Extraction des fichiers de WeMod…",
+            Some(frac),
+            format!("Décompression de l'archive en cours ({elapsed:.1} s)…"),
+        );
+        match unzip_child.try_wait().context("suivi processus unzip")? {
+            Some(st) => {
+                if !st.success() {
+                    let _ = std::fs::remove_dir_all(&tmp);
+                    let _ = std::fs::remove_file(&nupkg);
+                    anyhow::bail!("unzip a échoué sur {}", nupkg.display());
+                }
+                break;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
     }
+
     let lib = tmp.join("lib");
     let sub = std::fs::read_dir(&lib)?
         .flatten()
@@ -1000,26 +1045,70 @@ const DWRITECORE_URL: &str =
     "https://api.nuget.org/v3-flatcontainer/microsoft.windowsappsdk.dwrite/2.1.0/microsoft.windowsappsdk.dwrite.2.1.0.nupkg";
 const DWRITECORE_MEMBER: &str = "runtimes-framework/win-x64/native/DWriteCore.dll";
 
-fn ensure_dwritecore(bin: &Path) {
+fn ensure_dwritecore_with_progress(
+    bin: &Path,
+    tx: Option<&std::sync::mpsc::Sender<WemodInstallEvent>>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) {
     let target = bin.join("DWriteCore.dll");
     if target.is_file() {
         return;
     }
     let _ = std::fs::create_dir_all(bin);
     let tmp = bin.join(format!(".dwritecore_{}.nupkg.tmp", std::process::id()));
-    if curl_to(DWRITECORE_URL, &tmp).is_err() {
+    let Ok(mut child) = Command::new("curl")
+        .args(["-sL", "--fail", "--connect-timeout", "8", "--max-time", "30", "-o"])
+        .arg(&tmp)
+        .arg(DWRITECORE_URL)
+        .spawn()
+    else {
         let _ = std::fs::remove_file(&tmp);
         return;
+    };
+
+    let t0 = std::time::Instant::now();
+    loop {
+        if cancel.is_some_and(is_cancelled) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = std::fs::remove_file(&tmp);
+            return;
+        }
+        if let Some(t) = tx {
+            let elapsed = t0.elapsed().as_secs_f64();
+            let frac = 0.94 + (1.0 - (-elapsed / 2.0).exp()) * 0.05;
+            emit_progress(
+                t,
+                "Installation du composant graphique DWriteCore.dll…",
+                Some(frac),
+                "Correctif de rendu DirectWrite pour Wine / Proton",
+            );
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => {
+                if !st.success() {
+                    let _ = std::fs::remove_file(&tmp);
+                    return;
+                }
+                break;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+            Err(_) => {
+                let _ = std::fs::remove_file(&tmp);
+                return;
+            }
+        }
     }
+
     if let Ok(out) = Command::new("unzip")
         .arg("-p")
         .arg(&tmp)
         .arg(DWRITECORE_MEMBER)
         .output()
+        && out.status.success()
+        && !out.stdout.is_empty()
     {
-        if out.status.success() && !out.stdout.is_empty() {
-            let _ = std::fs::write(&target, &out.stdout);
-        }
+        let _ = std::fs::write(&target, &out.stdout);
     }
     let _ = std::fs::remove_file(&tmp);
 }

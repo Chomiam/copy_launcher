@@ -21,6 +21,7 @@ use crate::metadata::{self, GameMetadata};
 
 thread_local! {
     static IN_FLIGHT: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
+    static POSTER_TRIED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
 /// Vignette fixe `92x43` affichant `<root>/metadata/<key>.jpg` (`ContentFit::Cover`),
@@ -132,6 +133,35 @@ pub fn ensure_game_metadata_async(
                 IN_FLIGHT.with(|set| { set.borrow_mut().remove(&key); });
                 gtk4::glib::ControlFlow::Break
             }
+        }
+    });
+}
+
+/// Récupère en arrière-plan (au plus une tentative par jeu et par session) l'affiche
+/// verticale `600x900` pour le mode Grille, puis invoque `on_fetched` si téléchargée.
+pub fn ensure_game_poster_async(root: AppRoot, game: Game, on_fetched: impl Fn() + 'static) {
+    if metadata::poster_path(&root, &game.exe).is_file() {
+        return;
+    }
+    let key = root.resolve_game_key(&game.exe);
+    if POSTER_TRIED.with(|set| !set.borrow_mut().insert(key)) {
+        return;
+    }
+    let (tx, rx) = std::sync::mpsc::channel::<bool>();
+    std::thread::spawn(move || {
+        let ok = metadata::fetch_poster_if_missing(&root, &game);
+        let _ = tx.send(ok);
+    });
+    let rx = Rc::new(RefCell::new(rx));
+    gtk4::glib::timeout_add_local(Duration::from_millis(200), move || {
+        use std::sync::mpsc::TryRecvError;
+        match rx.borrow_mut().try_recv() {
+            Ok(true) => {
+                on_fetched();
+                gtk4::glib::ControlFlow::Break
+            }
+            Ok(false) | Err(TryRecvError::Disconnected) => gtk4::glib::ControlFlow::Break,
+            Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
         }
     });
 }
