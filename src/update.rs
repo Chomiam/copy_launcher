@@ -25,6 +25,9 @@ pub struct ReleaseAsset {
     pub browser_download_url: String,
     #[serde(default)]
     pub size: u64,
+    /// Empreinte fournie par l'API GitHub Releases (ex. `"sha256:..."`).
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 /// Informations complètes sur une mise à jour disponible.
@@ -283,6 +286,7 @@ pub fn select_asset(update: &Update, mode: &InstallMode) -> ReleaseAsset {
             browser_download_url: format!("{dl_base}/{name}"),
             name,
             size: 0,
+            digest: None,
         }
     };
 
@@ -312,6 +316,7 @@ pub fn select_asset(update: &Update, mode: &InstallMode) -> ReleaseAsset {
                     browser_download_url: format!("{dl_base}/{name}"),
                     name,
                     size: 0,
+                    digest: None,
                 }
             }),
         InstallMode::SystemEopkg => update
@@ -334,14 +339,22 @@ pub fn select_asset(update: &Update, mode: &InstallMode) -> ReleaseAsset {
                     browser_download_url: format!("{dl_base}/{name}"),
                     name,
                     size: 0,
+                    digest: None,
                 }
             }),
         InstallMode::LocalBinary(_) => find_deb()
             .or_else(|| {
-                update.assets.iter().find(|a| {
-                    let low = a.name.to_ascii_lowercase();
-                    low.ends_with(".tar.xz") || low.ends_with(".tar.gz") || low.ends_with(".tgz")
-                }).cloned()
+                update
+                    .assets
+                    .iter()
+                    .find(|a| {
+                        let low = a.name.to_ascii_lowercase();
+                        low.ends_with(".tar.xz")
+                            || low.ends_with(".tar.gz")
+                            || low.ends_with(".tgz")
+                            || low.ends_with("-x86_64")
+                    })
+                    .cloned()
             })
             .unwrap_or_else(fallback_deb),
     }
@@ -771,6 +784,273 @@ fn run_privileged_install(prog: &str, args: &[&str]) -> Result<()> {
     anyhow::bail!("échec de l'installation via {prog} (code {code}) : {summary}")
 }
 
+// ----------------------------------------------------------------------------
+// Intégrité cryptographique SHA-256 (FIPS 180-4 en pur Rust, sans crate externe)
+// ----------------------------------------------------------------------------
+
+struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+        0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+        0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+        0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+        0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+        0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+        0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+    ];
+
+    fn new() -> Self {
+        Self {
+            state: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+                0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+            ],
+            buf: [0u8; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
+        let mut w = [0u32; 64];
+        for (i, chunk) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(Self::K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+
+            h = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        for (st, add) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
+            *st = st.wrapping_add(add);
+        }
+    }
+
+    fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let take = (64 - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + take].copy_from_slice(&data[..take]);
+            self.buf_len += take;
+            data = &data[take..];
+            if self.buf_len == 64 {
+                Self::compress_block(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let mut chunks = data.chunks_exact(64);
+        for chunk in &mut chunks {
+            let block: &[u8; 64] = chunk.try_into().unwrap();
+            Self::compress_block(&mut self.state, block);
+        }
+        let rem = chunks.remainder();
+        self.buf[..rem.len()].copy_from_slice(rem);
+        self.buf_len = rem.len();
+    }
+
+    fn finalize_hex(mut self) -> String {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.buf[self.buf_len] = 0x80;
+        self.buf_len += 1;
+        if self.buf_len > 56 {
+            self.buf[self.buf_len..64].fill(0);
+            Self::compress_block(&mut self.state, &self.buf);
+            self.buf_len = 0;
+        }
+        self.buf[self.buf_len..56].fill(0);
+        self.buf[56..64].copy_from_slice(&bit_len.to_be_bytes());
+        Self::compress_block(&mut self.state, &self.buf);
+
+        let mut hex = String::with_capacity(64);
+        for word in self.state {
+            hex.push_str(&format!("{word:08x}"));
+        }
+        hex
+    }
+}
+
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = std::fs::File::open(path)
+        .with_context(|| format!("ouverture de {} pour contrôle SHA-256", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).context("lecture pour contrôle SHA-256")?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize_hex())
+}
+
+/// Extrait l'empreinte SHA-256 attendue pour `asset_name` depuis le contenu d'un
+/// fichier `SHA256SUMS` standard (`<64-hex>  <nom>` ou `<64-hex> *<nom>`).
+pub fn parse_sha256sums_for(sums_text: &str, asset_name: &str) -> Option<String> {
+    for line in sums_text.lines() {
+        let l = line.trim();
+        if l.is_empty() || l.starts_with('#') {
+            continue;
+        }
+        let mut parts = l.split_whitespace();
+        let Some(hash) = parts.next() else { continue };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            continue;
+        }
+        let rest = l[hash.len()..].trim().trim_start_matches('*').trim();
+        let fname = Path::new(rest)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(rest);
+        if fname == asset_name {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// Résout l'empreinte SHA-256 attendue pour `asset` :
+/// 1) champ `digest: "sha256:<hex>"` retourné par l'API GitHub Releases ;
+/// 2) fichier `SHA256SUMS` (ou `<asset>.sha256`) attaché aux assets de la release.
+fn resolve_expected_sha256(update: &Update, asset: &ReleaseAsset) -> Result<Option<String>> {
+    if let Some(d) = asset.digest.as_deref()
+        && let Some(hex) = d.trim().strip_prefix("sha256:")
+    {
+        let hex = hex.trim();
+        if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Some(hex.to_ascii_lowercase()));
+        }
+    }
+    let sums_asset = update.assets.iter().find(|a| {
+        let low = a.name.to_ascii_lowercase();
+        low == "sha256sums"
+            || low == "sha256sums.txt"
+            || a.name.eq_ignore_ascii_case(&format!("{}.sha256", asset.name))
+    });
+    let Some(sums) = sums_asset else {
+        return Ok(None);
+    };
+    let out = Command::new("curl")
+        .args([
+            "-fL",
+            "-sS",
+            "--max-time",
+            "15",
+            "-A",
+            "copy_launcher",
+            &sums.browser_download_url,
+        ])
+        .output()
+        .context("téléchargement de SHA256SUMS")?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "impossible de récupérer {} pour vérifier l'intégrité du paquet",
+            sums.name
+        );
+    }
+    let txt = String::from_utf8_lossy(&out.stdout);
+    // Supporte aussi un fichier `<asset>.sha256` contenant uniquement les 64 hex
+    let trimmed = txt.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Ok(Some(trimmed.to_ascii_lowercase()));
+    }
+    match parse_sha256sums_for(&txt, &asset.name) {
+        Some(h) => Ok(Some(h)),
+        None => anyhow::bail!(
+            "aucune entrée pour « {} » trouvée dans {}",
+            asset.name,
+            sums.name
+        ),
+    }
+}
+
+/// Vérifie les magic bytes du format de paquet ET l'empreinte SHA-256 (si publiée
+/// sur la release via `asset.digest` ou `SHA256SUMS`). Retourne `Ok(true)` si une
+/// empreinte cryptographique SHA-256 a été vérifiée avec succès.
+fn verify_package_integrity(
+    update: &Update,
+    asset: &ReleaseAsset,
+    pkg_path: &Path,
+    tx: &Sender<UpdateEvent>,
+) -> Result<bool> {
+    let mut head = [0u8; 8];
+    let n = std::fs::File::open(pkg_path)
+        .and_then(|mut f| f.read(&mut head))
+        .context("lecture de l'en-tête du paquet téléchargé")?;
+    let low = asset.name.to_ascii_lowercase();
+    let magic_ok = if low.ends_with(".deb") {
+        n >= 8 && &head == b"!<arch>\n"
+    } else if low.ends_with(".rpm") {
+        n >= 4 && head[..4] == [0xed, 0xab, 0xee, 0xdb]
+    } else if low.ends_with(".eopkg") || low.ends_with(".zip") {
+        n >= 4 && &head[..4] == b"PK\x03\x04"
+    } else if low.ends_with(".tar.gz") || low.ends_with(".tgz") {
+        n >= 2 && head[..2] == [0x1f, 0x8b]
+    } else if low.ends_with(".tar.xz") {
+        n >= 6 && &head[..6] == b"\xfd7zXZ\x00"
+    } else {
+        n >= 4 && &head[..4] == b"\x7fELF"
+    };
+    if !magic_ok {
+        anyhow::bail!(
+            "le fichier téléchargé ({}) ne correspond pas au format binaire attendu",
+            asset.name
+        );
+    }
+
+    if let Some(expected) = resolve_expected_sha256(update, asset)? {
+        let _ = tx.send(UpdateEvent::Progress {
+            stage: "Vérification de l'intégrité SHA-256…".to_string(),
+            fraction: Some(1.0),
+            detail: format!("Contrôle SHA-256 de {}…", asset.name),
+        });
+        let actual = sha256_file(pkg_path)?;
+        if !actual.eq_ignore_ascii_case(&expected) {
+            anyhow::bail!(
+                "échec du contrôle d'intégrité SHA-256 pour {} (attendu : {}, obtenu : {}) — installation annulée",
+                asset.name,
+                expected,
+                actual
+            );
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
 fn perform_update_inner(
     update: &Update,
     mode: &InstallMode,
@@ -787,7 +1067,10 @@ fn perform_update_inner(
     // 1. Téléchargement avec suivi réel de la taille sur disque
     download_asset(&asset, &pkg_path, tx)?;
 
-    // 2. Installation selon le mode détecté
+    // 2. Vérification d'intégrité (magic bytes + SHA-256 via digest GitHub ou SHA256SUMS)
+    let sha256_verified = verify_package_integrity(update, &asset, &pkg_path, tx)?;
+
+    // 3. Installation selon le mode détecté
     let pkg_str = pkg_path
         .to_str()
         .context("chemin du paquet téléchargé non UTF-8")?;
@@ -829,6 +1112,13 @@ fn perform_update_inner(
             if crate::deps::have("dnf") {
                 run_privileged_install("dnf", &["install", "-y", pkg_str])?;
             } else if crate::deps::have("zypper") {
+                // build_pkg.py génère un RPM non signé GPG : n'autoriser
+                // --allow-unsigned-rpm sous openSUSE que si le SHA-256 a été vérifié.
+                if !sha256_verified {
+                    anyhow::bail!(
+                        "installation zypper refusée : aucune empreinte SHA-256 disponible pour vérifier ce paquet RPM non signé."
+                    );
+                }
                 run_privileged_install(
                     "zypper",
                     &["--non-interactive", "install", "--allow-unsigned-rpm", pkg_str],
@@ -999,21 +1289,25 @@ mod tests {
                     name: "copy_launcher-1.2.0-1.src.rpm".into(),
                     browser_download_url: "https://example.invalid/src.rpm".into(),
                     size: 500,
+                    digest: None,
                 },
                 ReleaseAsset {
                     name: "copy_launcher-1.2.0-1.x86_64.rpm".into(),
                     browser_download_url: "https://example.invalid/bin.rpm".into(),
                     size: 1600,
+                    digest: None,
                 },
                 ReleaseAsset {
                     name: "copy_launcher_1.2.0-1_amd64.deb".into(),
                     browser_download_url: "https://example.invalid/bin.deb".into(),
                     size: 1500,
+                    digest: None,
                 },
                 ReleaseAsset {
                     name: "copy_launcher-1.2.0-1-1-x86_64.eopkg".into(),
                     browser_download_url: "https://example.invalid/bin.eopkg".into(),
                     size: 1550,
+                    digest: None,
                 },
             ],
         };
@@ -1182,15 +1476,16 @@ mod tests {
                 name: "copy_launcher-9.9.9-x86_64".to_string(),
                 browser_download_url: asset_url.clone(),
                 size: new_elf.len() as u64,
+                digest: Some({
+                    let mut h = Sha256::new();
+                    h.update(&new_elf);
+                    format!("sha256:{}", h.finalize_hex())
+                }),
             }],
         };
-        // Pour forcer l'utilisation de l'asset de notre serveur HTTP local :
-        let mut upd_deb_named = upd;
-        upd_deb_named.assets[0].name = "copy_launcher_9.9.9-1_amd64.deb".to_string();
-
         let (tx, rx) = std::sync::mpsc::channel();
         perform_update(
-            &upd_deb_named,
+            &upd,
             &InstallMode::LocalBinary(target_bin.clone()),
             tx,
         );
@@ -1206,5 +1501,57 @@ mod tests {
             "succès final attendu : {events:?}"
         );
         assert_eq!(std::fs::read(&target_bin).unwrap(), new_elf);
+    }
+
+    #[test]
+    fn test_sha256_nist_vectors_and_mismatch_rejection() {
+        let mut h_empty = Sha256::new();
+        h_empty.update(b"");
+        assert_eq!(
+            h_empty.finalize_hex(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+        let mut h_abc = Sha256::new();
+        h_abc.update(b"abc");
+        assert_eq!(
+            h_abc.finalize_hex(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+
+        let sums = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  other.rpm\n\
+                    ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad *copy_launcher_1.2.0-1_amd64.deb\n";
+        assert_eq!(
+            parse_sha256sums_for(sums, "copy_launcher_1.2.0-1_amd64.deb").as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+
+        // Vérifie qu'une mauvaise empreinte SHA-256 bloque l'installation avant tout remplacement
+        let tmp = TempUpdateDir::create().unwrap();
+        let pkg = tmp.path.join("copy_launcher-9.9.9-x86_64");
+        let mut elf = b"\x7fELF".to_vec();
+        elf.resize(2048, 0xAA);
+        std::fs::write(&pkg, &elf).unwrap();
+        let bad_asset = ReleaseAsset {
+            name: "copy_launcher-9.9.9-x86_64".into(),
+            browser_download_url: "https://example.invalid/bin".into(),
+            size: elf.len() as u64,
+            digest: Some(
+                "sha256:0000000000000000000000000000000000000000000000000000000000000000".into(),
+            ),
+        };
+        let upd = Update {
+            current: "1.1.16".into(),
+            latest: "9.9.9".into(),
+            url: String::new(),
+            notes: String::new(),
+            published_at: None,
+            assets: vec![bad_asset.clone()],
+        };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let err = verify_package_integrity(&upd, &bad_asset, &pkg, &tx).unwrap_err();
+        assert!(
+            err.to_string().contains("SHA-256"),
+            "erreur SHA-256 attendue : {err}"
+        );
     }
 }

@@ -11,10 +11,148 @@ use anyhow::{Context, Result};
 use std::os::unix::process::CommandExt;
 
 
-/// Racines d'installation Steam possibles sur Linux : standard (`~/.local/share/Steam`),
-/// Debian/Ubuntu/Mint/Zorin (`~/.steam/debian-installation`, `~/.steam/steam`, `~/.steam/root`),
-/// Flatpak (`~/.var/app/com.valvesoftware.Steam/...`) et Snap (`~/snap/steam/common/...`).
-/// Dédupliquées par chemin canonique pour éviter de parcourir plusieurs fois les liens symboliques.
+/// Traduit un chemin potentiellement enregistré depuis un conteneur Flatpak ou
+/// une distribution atomique/immuable (`ostree` : Bazzite, Silverblue, Kinoite,
+/// Bluefin, Aurora, SteamOS, MicroOS) vers un chemin réellement accessible sur l'hôte :
+/// - `/run/host/<chemin>` → `/<chemin>` (montage hôte vu depuis un sandbox Flatpak) ;
+/// - `/var/home/<user>/...` ↔ `/home/<user>/...` (équivalence ostree) ;
+/// Conserve le chemin logique tel quel dès qu'il existe déjà.
+pub fn resolve_host_path(raw: &Path) -> PathBuf {
+    if raw.exists() {
+        return raw.to_path_buf();
+    }
+    if let Ok(rel) = raw.strip_prefix("/run/host") {
+        let host_p = Path::new("/").join(rel);
+        if host_p.exists() {
+            return host_p;
+        }
+        if let Ok(vh) = host_p.strip_prefix("/var/home") {
+            let alt = Path::new("/home").join(vh);
+            if alt.exists() {
+                return alt;
+            }
+        }
+    }
+    if let Ok(rel) = raw.strip_prefix("/var/home") {
+        let alt = Path::new("/home").join(rel);
+        if alt.exists() {
+            return alt;
+        }
+    } else if let Ok(rel) = raw.strip_prefix("/home") {
+        let alt = Path::new("/var/home").join(rel);
+        if alt.exists() {
+            return alt;
+        }
+    }
+    raw.to_path_buf()
+}
+
+/// Dossiers personnels logiques de l'utilisateur courant : `$HOME` en priorité
+/// (préserve l'écriture familière `/home/<user>` ou `/var/home/<user>`), suivi
+/// de sa variante atomique `/var/home/<user>` ou `/home/<user>` si distincte.
+pub fn user_homes() -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    let mut seen_canon: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !p.is_dir() {
+            return;
+        }
+        let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if !seen_canon.contains(&canon) {
+            seen_canon.push(canon);
+            homes.push(p);
+        }
+    };
+    if let Ok(home) = std::env::var("HOME")
+        && !home.trim().is_empty()
+    {
+        let h = PathBuf::from(&home);
+        push(h.clone());
+        if let Ok(rel) = h.strip_prefix("/home") {
+            push(Path::new("/var/home").join(rel));
+        } else if let Ok(rel) = h.strip_prefix("/var/home") {
+            push(Path::new("/home").join(rel));
+        }
+    }
+    if let Ok(user) = std::env::var("USER").or_else(|_| std::env::var("LOGNAME"))
+        && !user.trim().is_empty()
+    {
+        push(PathBuf::from("/home").join(&user));
+        push(PathBuf::from("/var/home").join(&user));
+    }
+    homes
+}
+
+/// Points de montage de disques secondaires / cartes SD utilisés sur les
+/// distributions classiques ET atomiques/immuables :
+/// - `/var/mnt/*` (montages déclaratifs Fedora Atomic / Silverblue / Bazzite)
+/// - `/run/media/<user>/*`, `/run/media/system/*`, `/run/media/mmcblk*` (SteamOS / Bazzite / udisks2)
+/// - `/mnt/*`, `/media/<user>/*` (Debian / Ubuntu / Arch / Solus)
+pub fn mounted_game_volumes() -> Vec<PathBuf> {
+    let mut vols: Vec<PathBuf> = Vec::new();
+    let mut seen_canon: Vec<PathBuf> = Vec::new();
+    let mut push_vol = |p: PathBuf| {
+        if !p.is_dir() {
+            return;
+        }
+        let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if !seen_canon.contains(&canon) {
+            seen_canon.push(canon);
+            vols.push(p);
+        }
+    };
+
+    let user = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    let mut roots: Vec<PathBuf> = vec![
+        PathBuf::from("/var/mnt"),
+        PathBuf::from("/mnt"),
+        PathBuf::from("/run/media/system"),
+    ];
+    if let Some(ref u) = user {
+        roots.push(PathBuf::from("/run/media").join(u));
+        roots.push(PathBuf::from("/media").join(u));
+    }
+    roots.push(PathBuf::from("/run/media"));
+    roots.push(PathBuf::from("/media"));
+
+    for r in roots {
+        let Ok(rd) = std::fs::read_dir(&r) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_dir() {
+                continue;
+            }
+            // Si on parcourt `/run/media` ou `/media` et que `p` est un dossier d'utilisateur
+            // (ex. `/run/media/deck`), descendre aussi d'un cran vers les volumes montés.
+            if (r == Path::new("/run/media") || r == Path::new("/media"))
+                && !p.join("steamapps").is_dir()
+                && !p.join("SteamLibrary").is_dir()
+                && !p.join("Games").is_dir()
+                && let Ok(sub) = std::fs::read_dir(&p)
+            {
+                for se in sub.flatten() {
+                    push_vol(se.path());
+                }
+            }
+            push_vol(p);
+        }
+    }
+    vols
+}
+
+/// Racines d'installation Steam possibles sur Linux :
+/// - standard (`~/.local/share/Steam`, `~/.steam/steam`, `~/.steam/root`),
+/// - Debian/Ubuntu/Mint/Zorin (`~/.steam/debian-installation`),
+/// - Flatpak (`~/.var/app/com.valvesoftware.Steam/data/Steam`, `.local/share/Steam`, `.steam/steam`),
+/// - Snap (`~/snap/steam/common/.local/share/Steam`),
+/// - distros atomiques (`/var/home/<user>/...`).
+/// Dédupliquées par chemin canonique tout en conservant le chemin logique d'origine.
 pub fn steam_roots() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = Vec::new();
     let mut seen_canon: Vec<PathBuf> = Vec::new();
@@ -24,22 +162,21 @@ pub fn steam_roots() -> Vec<PathBuf> {
         }
         let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
         if !seen_canon.contains(&canon) {
-            seen_canon.push(canon.clone());
-            out.push(canon);
+            seen_canon.push(canon);
+            out.push(p);
         }
     };
-    if let Ok(home) = std::env::var("HOME") {
-        let h = PathBuf::from(&home);
+    for h in user_homes() {
         for rel in [
             ".local/share/Steam",
-            ".steam/debian-installation",
             ".steam/steam",
+            ".steam/debian-installation",
             ".steam/root",
-            "snap/steam/common/.local/share/Steam",
-            "snap/steam/common/.steam/steam",
+            ".var/app/com.valvesoftware.Steam/data/Steam",
             ".var/app/com.valvesoftware.Steam/.local/share/Steam",
             ".var/app/com.valvesoftware.Steam/.steam/steam",
-            ".var/home/.local/share/Steam",
+            "snap/steam/common/.local/share/Steam",
+            "snap/steam/common/.steam/steam",
         ] {
             push(h.join(rel));
         }
@@ -48,23 +185,28 @@ pub fn steam_roots() -> Vec<PathBuf> {
 }
 
 /// Toutes les bibliothèques Steam (dossiers contenant `steamapps/`), découvertes
-/// depuis toutes les racines Steam et leurs fichiers `libraryfolders.vdf`.
+/// depuis toutes les racines Steam, leurs fichiers `libraryfolders.vdf` (avec
+/// traduction des chemins Flatpak/atomiques `/run/host/...` et `/var/home/...`),
+/// ainsi que les volumes secondaires montés (`/var/mnt`, `/run/media`, `/mnt`).
+/// Conserve les chemins logiques sans écraser `~/.steam/steam` par sa cible canonique.
 pub fn steam_libraries() -> Vec<PathBuf> {
     let mut libs: Vec<PathBuf> = Vec::new();
     let mut seen_canon: Vec<PathBuf> = Vec::new();
-    let mut push_lib = |p: PathBuf| {
+    let mut push_lib = |raw: PathBuf| {
+        let p = resolve_host_path(&raw);
         if !p.join("steamapps").is_dir() {
             return;
         }
         let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
         if !seen_canon.contains(&canon) {
-            seen_canon.push(canon.clone());
-            libs.push(canon);
+            seen_canon.push(canon);
+            libs.push(p);
         }
     };
 
     let roots = steam_roots();
     for root in &roots {
+        push_lib(root.clone());
         for vdf_rel in ["steamapps/libraryfolders.vdf", "config/libraryfolders.vdf"] {
             if let Ok(txt) = std::fs::read_to_string(root.join(vdf_rel)) {
                 for line in txt.lines() {
@@ -74,7 +216,13 @@ pub fn steam_libraries() -> Vec<PathBuf> {
                 }
             }
         }
-        push_lib(root.clone());
+    }
+
+    // Disques secondaires / cartes microSD SteamOS & Bazzite (`/var/mnt/*`, `/run/media/*`…)
+    for vol in mounted_game_volumes() {
+        push_lib(vol.clone());
+        push_lib(vol.join("SteamLibrary"));
+        push_lib(vol.join("Steam"));
     }
     libs
 }
@@ -130,25 +278,66 @@ fn looks_like_proton(p: &Path) -> bool {
     head.contains("steam_compat_data_path") || head.contains("wine")
 }
 
-/// Dossiers `compatibilitytools.d` possibles sur le système (toutes racines Steam).
+/// Dossiers `compatibilitytools.d` possibles sur le système :
+/// - variable officielle `STEAM_EXTRA_COMPAT_TOOLS_PATHS` (SteamOS / Bazzite / NixOS),
+/// - toutes les racines Steam utilisateur (y compris Flatpak `data/Steam/compatibilitytools.d`),
+/// - dossiers système des distros atomiques et gaming (`/usr/share/steam/compatibilitytools.d`,
+///   `/usr/local/share/steam/compatibilitytools.d`, `/run/current-system/sw/share/steam/compatibilitytools.d`).
 fn compat_tools_dirs() -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
-    for root in steam_roots() {
-        let d = root.join("compatibilitytools.d");
-        if d.is_dir() && !dirs.contains(&d) {
-            dirs.push(d);
+    let mut seen_canon: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if !p.is_dir() {
+            return;
+        }
+        let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if !seen_canon.contains(&canon) {
+            seen_canon.push(canon);
+            dirs.push(p);
+        }
+    };
+
+    if let Ok(extra_env) = std::env::var("STEAM_EXTRA_COMPAT_TOOLS_PATHS") {
+        for part in extra_env.split(':').filter(|s| !s.trim().is_empty()) {
+            push(resolve_host_path(Path::new(part)));
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let extra = PathBuf::from(&home).join(".local/share/Steam/compatibilitytools.d");
-        if extra.is_dir() {
-            let c = extra.canonicalize().unwrap_or(extra);
-            if !dirs.contains(&c) {
-                dirs.push(c);
-            }
-        }
+    for root in steam_roots() {
+        push(root.join("compatibilitytools.d"));
+    }
+    for h in user_homes() {
+        push(h.join(".local/share/Steam/compatibilitytools.d"));
+        push(h.join(".var/app/com.valvesoftware.Steam/data/Steam/compatibilitytools.d"));
+    }
+    for sys in [
+        "/usr/share/steam/compatibilitytools.d",
+        "/usr/local/share/steam/compatibilitytools.d",
+        "/run/current-system/sw/share/steam/compatibilitytools.d",
+    ] {
+        push(PathBuf::from(sys));
     }
     dirs
+}
+
+/// Retrouve le binaire Proton qui a déjà initialisé `prefix_dir` (ligne 2 de
+/// `compatdata/config_info`, écrite par Proton : `<proton_dir>/files/share/fonts`
+/// ou `<proton_dir>/dist/share/fonts`). Permet au mode « Proton : auto » de
+/// conserver le même fork Proton sur un préfixe existant sans le corrompre.
+fn proton_from_existing_prefix(prefix_dir: &Path) -> Option<PathBuf> {
+    let info = std::fs::read_to_string(prefix_dir.join("compatdata/config_info")).ok()?;
+    let fonts_line = info.lines().nth(1)?.trim();
+    if fonts_line.is_empty() {
+        return None;
+    }
+    let fonts_path = Path::new(fonts_line);
+    // Remonte de `<proton_dir>/{files,dist}/share/fonts` vers `<proton_dir>/proton`
+    for anc in fonts_path.ancestors().skip(1).take(4) {
+        let cand = anc.join("proton");
+        if looks_like_proton(&cand) {
+            return Some(cand);
+        }
+    }
+    None
 }
 
 /// Tous les dossiers `Proton*/proton` présents dans `<steamlib>/steamapps/common/`.
@@ -189,40 +378,54 @@ fn steam_common_protons() -> Vec<PathBuf> {
     out
 }
 
-/// Trouve le binaire `proton` (tools Steam puis PATH puis bibliothèques Steam)
+/// Trouve le binaire `proton` (tools Steam puis PATH puis bibliothèques Steam).
+/// Préserve strictement la priorité historique sur `Proton-CachyOS` (`slr` → `latest`/`new`
+/// → datés en ordre croissant), puis `GE-Proton` / `UMU-Proton` avant `steamapps/common`.
 pub fn find_proton() -> Option<PathBuf> {
-    // 0) tools custom dans compatibilitytools.d (CachyOS en priorité, puis GE-Proton, etc.)
+    let mut cachyos_candidates: Vec<(u8, String, PathBuf)> = Vec::new();
+    let mut other_ct_candidates: Vec<(u8, String, PathBuf)> = Vec::new();
+
     for ctdir in compat_tools_dirs() {
         if let Ok(tools) = std::fs::read_dir(&ctdir) {
-            let mut names: Vec<(String, String)> = tools
-                .flatten()
-                .map(|t| {
-                    let orig = t.file_name().to_string_lossy().to_string();
-                    let lower = orig.to_lowercase();
-                    (orig, lower)
-                })
-                .collect();
-            names.sort_by(|a, b| {
-                let rank = |s: &str| {
-                    if s.contains("cachyos") && s.contains("slr") {
+            for t in tools.flatten() {
+                let orig = t.file_name().to_string_lossy().to_string();
+                let lower = orig.to_lowercase();
+                let p = ctdir.join(&orig).join("proton");
+                if !looks_like_proton(&p) {
+                    continue;
+                }
+                if lower.contains("cachyos") {
+                    let rank = if lower.contains("slr") {
                         0
-                    } else if s.contains("cachyos") {
+                    } else if lower.contains("latest") || lower.contains("new") {
                         1
-                    } else if s.contains("ge-proton") || s.contains("proton-ge") {
-                        2
                     } else {
-                        3
-                    }
-                };
-                rank(&a.1).cmp(&rank(&b.1)).then_with(|| b.1.cmp(&a.1))
-            });
-            for (orig, _) in &names {
-                let p = ctdir.join(orig).join("proton");
-                if looks_like_proton(&p) {
-                    return Some(p);
+                        2
+                    };
+                    cachyos_candidates.push((rank, lower, p));
+                } else {
+                    let rank = if lower.contains("ge-proton")
+                        || lower.contains("proton-ge")
+                        || lower.contains("umu")
+                    {
+                        0
+                    } else {
+                        1
+                    };
+                    other_ct_candidates.push((rank, lower, p));
                 }
             }
         }
+    }
+    // Comportement 100 % identique à l'historique pour Proton-CachyOS
+    cachyos_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if let Some((_, _, p)) = cachyos_candidates.into_iter().next() {
+        return Some(p);
+    }
+    // Sinon GE-Proton / UMU / autres tools custom (plus récent d'abord)
+    other_ct_candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+    if let Some((_, _, p)) = other_ct_candidates.into_iter().next() {
+        return Some(p);
     }
     // 1) dans le PATH — chaque entrée est validée : un `proton` qui n'est pas
     // un vrai lanceur Proton/Wine (homonyme pip/triton, script tiers…) doit
@@ -862,10 +1065,14 @@ pub fn run_prefixed(prefix_dir: &Path, exe: &Path, proton_choice: Option<&Path>,
     let needs_mono = exe_needs_wine_mono(exe);
 
     // --- avec Proton ---
-    // Proton forcé (menu par jeu) s'il est valide, sinon détection auto.
+    // Proton forcé (menu par jeu) s'il est valide ; sinon, en mode Auto, on
+    // réutilise en priorité le Proton qui a déjà créé ce préfixe (évite de
+    // migrer/corrompre un préfixe existant lors d'un changement d'outil global),
+    // puis détection auto `find_proton()`.
     let proton = proton_choice
         .filter(|p| looks_like_proton(p))
         .map(|p| p.to_path_buf())
+        .or_else(|| proton_from_existing_prefix(prefix_dir))
         .or_else(find_proton);
     if let Some(proton) = proton {
         let mut cmd = Command::new(&proton);

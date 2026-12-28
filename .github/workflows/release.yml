@@ -183,6 +183,27 @@ jobs:
               > SHA256SUMS
             sha256sum -c SHA256SUMS
           )
+          # 5. Génération explicite des notes de release (commits depuis le tag précédent + liste des paquets)
+          PREV_TAG="$(git describe --tags --abbrev=0 "${GITHUB_SHA}^" 2>/dev/null || true)"
+          {
+            echo "## Mises à jour (${VERSION})"
+            echo ""
+            if [ -n "${PREV_TAG}" ]; then
+              git log "${PREV_TAG}..${GITHUB_SHA}" --no-merges --pretty=format:"- %s (\`%h\`)"
+            else
+              git log -n 15 --no-merges --pretty=format:"- %s (\`%h\`)"
+            fi
+            echo ""
+            echo ""
+            echo "## Paquets (${VERSION})"
+            echo ""
+            echo "- \`copy_launcher-${VERSION}-1-1-x86_64.eopkg\` (Solus)"
+            echo "- \`copy_launcher_${VERSION}-1_amd64.deb\` (Debian / Ubuntu / Mint / Zorin)"
+            echo "- \`copy_launcher-${VERSION}-1.x86_64.rpm\` (Fedora / RHEL / openSUSE / Bazzite)"
+            echo "- \`copy_launcher-${VERSION}-dist.tar.gz\` (distribution portable)"
+            echo "- \`copy_launcher-${VERSION}-x86_64\` (binaire brut x86_64)"
+            echo "- \`SHA256SUMS\` (empreintes SHA-256 vérifiées par l'auto-updater)"
+          } > dist/RELEASE_NOTES.md
           ls -lh dist/
 
       - name: Publish GitHub Release
@@ -191,17 +212,9 @@ jobs:
           tag_name: ${{ steps.meta.outputs.tag }}
           name: Copy Launcher ${{ steps.meta.outputs.version }}
           prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
-          generate_release_notes: true
+          generate_release_notes: false
+          body_path: dist/RELEASE_NOTES.md
           fail_on_unmatched_files: true
-          body: |
-            ## Paquets (${{ steps.meta.outputs.version }})
-
-            - `copy_launcher-${{ steps.meta.outputs.version }}-1-1-x86_64.eopkg` (Solus)
-            - `copy_launcher_${{ steps.meta.outputs.version }}-1_amd64.deb` (Debian / Ubuntu / Mint / Zorin)
-            - `copy_launcher-${{ steps.meta.outputs.version }}-1.x86_64.rpm` (Fedora / RHEL / openSUSE)
-            - `copy_launcher-${{ steps.meta.outputs.version }}-dist.tar.gz` (distribution portable)
-            - `copy_launcher-${{ steps.meta.outputs.version }}-x86_64` (binaire brut x86_64)
-            - `SHA256SUMS` (empreintes SHA-256)
           files: |
             dist/copy_launcher-${{ steps.meta.outputs.version }}-1-1-x86_64.eopkg
             dist/copy_launcher_${{ steps.meta.outputs.version }}-1_amd64.deb

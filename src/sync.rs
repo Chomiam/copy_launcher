@@ -257,34 +257,73 @@ fn copy_dir_all(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Vrai pour un pseudo-dossier système créé par `wineboot` dans `drive_c/users/`
+/// qui ne correspond pas au profil réel du joueur (`Default` trie avant `axel`
+/// en ASCII : `D` < `a` !).
+fn is_wine_system_profile(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "public" | "default" | "default user" | "all users" | "root"
+    )
+}
+
 /// Résout un chemin relatif de sauvegarde (`drive_c/users/<user>/...`) dans un
 /// préfixe donné : si le préfixe est un préfixe Wine pur (où l'utilisateur est
 /// `$USER` et non `steamuser`), remplace automatiquement l'utilisateur absent
-/// par le dossier utilisateur réel du préfixe.
+/// par le dossier utilisateur réel du préfixe (en privilégiant `$USER`/`$LOGNAME`
+/// et en excluant `Public`, `Default`, `Default User`, `All Users`, `root`).
 fn resolve_save_path_in_pfx(pfx: &Path, rel: &str) -> PathBuf {
     let direct = pfx.join(rel);
     if direct.exists() {
         return direct;
     }
-    if let Some(after_users) = rel.strip_prefix("drive_c/users/") {
-        if let Some((_orig_user, tail)) = after_users.split_once('/') {
-            let users_dir = pfx.join("drive_c/users");
-            if let Ok(rd) = std::fs::read_dir(&users_dir) {
-                let mut real_users: Vec<PathBuf> = rd
-                    .flatten()
-                    .map(|e| e.path())
-                    .filter(|p| {
-                        p.is_dir()
-                            && !p
-                                .file_name()
-                                .map(|n| n.to_string_lossy().eq_ignore_ascii_case("Public"))
-                                .unwrap_or(true)
-                    })
-                    .collect();
-                real_users.sort();
-                if let Some(u) = real_users.into_iter().next() {
-                    return u.join(tail);
-                }
+    if let Some(after_users) = rel.strip_prefix("drive_c/users/")
+        && let Some((_orig_user, tail)) = after_users.split_once('/')
+    {
+        let users_dir = pfx.join("drive_c/users");
+        if let Ok(rd) = std::fs::read_dir(&users_dir) {
+            let mut real_users: Vec<(String, PathBuf)> = rd
+                .flatten()
+                .filter_map(|e| {
+                    let p = e.path();
+                    // Ignorer les liens symboliques vers Public/Default et les non-dossiers
+                    let md = std::fs::symlink_metadata(&p).ok()?;
+                    if !md.file_type().is_dir() {
+                        return None;
+                    }
+                    let name = p.file_name()?.to_string_lossy().into_owned();
+                    if is_wine_system_profile(&name) {
+                        return None;
+                    }
+                    Some((name, p))
+                })
+                .collect();
+
+            let host_user = std::env::var("USER")
+                .or_else(|_| std::env::var("LOGNAME"))
+                .ok()
+                .filter(|u| !u.trim().is_empty());
+
+            real_users.sort_by(|(a, _), (b, _)| {
+                let rank = |name: &str| -> u8 {
+                    if host_user
+                        .as_deref()
+                        .is_some_and(|hu| name.eq_ignore_ascii_case(hu))
+                    {
+                        0
+                    } else if name.eq_ignore_ascii_case("steamuser") {
+                        1
+                    } else {
+                        2
+                    }
+                };
+                rank(a)
+                    .cmp(&rank(b))
+                    .then_with(|| a.to_ascii_lowercase().cmp(&b.to_ascii_lowercase()))
+            });
+
+            if let Some((_, u)) = real_users.into_iter().next() {
+                return u.join(tail);
             }
         }
     }
@@ -333,8 +372,11 @@ mod tests {
     fn resolve_save_path_maps_steamuser_to_wine_user() {
         let pfx = std::env::temp_dir().join(format!("cl_sync_pfx_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&pfx);
-        std::fs::create_dir_all(pfx.join("drive_c/users/Public")).unwrap();
-        std::fs::create_dir_all(pfx.join("drive_c/users/axel/AppData/Local")).unwrap();
+        // `Default` et `All Users` sont créés par wineboot et trient avant `zoe`/`axel` en ASCII ('D' < 'a')
+        for sys in ["Public", "Default", "Default User", "All Users", "root"] {
+            std::fs::create_dir_all(pfx.join("drive_c/users").join(sys)).unwrap();
+        }
+        std::fs::create_dir_all(pfx.join("drive_c/users/zoe/AppData/Local")).unwrap();
 
         let mapped = resolve_save_path_in_pfx(
             &pfx,
@@ -342,7 +384,7 @@ mod tests {
         );
         assert_eq!(
             mapped,
-            pfx.join("drive_c/users/axel/AppData/Local/MyGame/Saved")
+            pfx.join("drive_c/users/zoe/AppData/Local/MyGame/Saved")
         );
         let _ = std::fs::remove_dir_all(&pfx);
     }

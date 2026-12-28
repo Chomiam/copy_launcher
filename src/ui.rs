@@ -2861,13 +2861,17 @@ fn open_search_window(
     content.set_margin_top(12);
     content.set_margin_bottom(12);
 
-    let head = Label::new(Some("Jeux installés via Steam, Heroic Games Launcher ou Faugus :"));
+    let head = Label::new(Some(
+        "Jeux installés via Steam, Heroic, Lutris, Bottles ou Faugus :",
+    ));
     head.set_halign(gtk4::Align::Start);
     head.set_wrap(true);
 
     // champ de filtre en direct : nom, source ou chemin
     let entry = Entry::new();
-    entry.set_placeholder_text(Some("Rechercher : nom du jeu, source (Steam/Heroic/Faugus) ou chemin…"));
+    entry.set_placeholder_text(Some(
+        "Rechercher : nom du jeu, source (Steam/Heroic/Lutris/Bottles/Faugus) ou chemin…",
+    ));
     entry.set_hexpand(true);
     entry.set_tooltip_text(Some("Filtre la liste à chaque frappe"));
 
@@ -3007,7 +3011,12 @@ fn rebuild_found_list(
         vb.append(&nm);
         vb.append(&ex);
 
-        let already = ctx.games.borrow().games.iter().any(|g| g.exe == fg.exe);
+        let already = ctx
+            .games
+            .borrow()
+            .games
+            .iter()
+            .any(|g| crate::library::same_exe_path(&g.exe, &fg.exe));
         let add_btn = Button::default();
         let abl = Label::new(Some(if already { "✓ Déjà dans la liste" } else { "+ Ajouter" }));
         add_btn.set_child(Some(&abl));
@@ -3025,7 +3034,11 @@ fn rebuild_found_list(
                 let exe_key = r.resolve_game_key(&fg.exe);
                 {
                     let mut gb = g2.borrow_mut();
-                    if gb.games.iter().any(|g| g.exe == fg.exe) {
+                    if gb
+                        .games
+                        .iter()
+                        .any(|g| crate::library::same_exe_path(&g.exe, &fg.exe))
+                    {
                         st.set_label(&format!("« {} » est déjà dans la liste.", fg.name));
                         return;
                     }
