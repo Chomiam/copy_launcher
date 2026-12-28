@@ -124,8 +124,8 @@ fn exe_filter() -> Option<FileFilter> {
 /// Lignes actuellement affichées (permet de vider le ListBox sans ContainerExt).
 type Rows = Rc<RefCell<Vec<GtkBox>>>;
 
-/// Processus lancés par jeu : clé = chemin exe, valeur = (pid jeu, pid trainer).
-type Running = Rc<RefCell<HashMap<String, (u32, Option<u32>)>>>;
+/// Processus lancés par jeu : clé = chemin exe, valeur = (pid jeu, pid trainer/wemod, instant de lancement).
+type Running = Rc<RefCell<HashMap<String, (u32, Option<u32>, std::time::Instant)>>>;
 
 // ------------------------------------------------------------------ entrée --
 pub fn run(root: crate::config::AppRoot) -> anyhow::Result<()> {
@@ -153,28 +153,36 @@ pub fn run(root: crate::config::AppRoot) -> anyhow::Result<()> {
 }
 
 fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindow {
+    crate::ui_wemod::install_app_css();
+
     let games = Rc::new(RefCell::new(
         crate::config::GameList::load(&root).unwrap_or_default()));
     let rows: Rows = Rc::new(RefCell::new(Vec::new()));
     let running: Running = Rc::new(RefCell::new(HashMap::new()));
 
     // ---------- widgets -------------------------------------------------------
-    let content = GtkBox::new(Orientation::Vertical, 14);
+    let content = GtkBox::new(Orientation::Vertical, 12);
     content.set_margin_start(18);
     content.set_margin_end(18);
     content.set_margin_top(16);
     content.set_margin_bottom(16);
 
     let bar = GtkBox::new(Orientation::Horizontal, 10);
+    bar.add_css_class("toolbar-box");
     let title = Label::new(Some(&format!("Copy Launcher {}", crate::config::VERSION)));
     title.set_hexpand(true);
+    title.set_xalign(0.0);
+    title.add_css_class("app-title");
 
     let add_btn = Button::default();
     let albl = Label::new(Some("+ Ajouter un jeu"));
     add_btn.set_child(Some(&albl));
     let deps_btn = Button::default();
-    let dlbl = Label::new(Some("Dépendances"));
+    let dlbl = Label::new(Some("⚙ Dépendances"));
     deps_btn.set_child(Some(&dlbl));
+    deps_btn.set_tooltip_text(Some(
+        "Vérifier les paquets système requis et gérer l'installation de WeMod",
+    ));
     let data_btn = Button::default();
     let datalbl = Label::new(Some("📁 Données"));
     data_btn.set_child(Some(&datalbl));
@@ -186,39 +194,40 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
         "Vérifier si une mise à jour de Copy Launcher est disponible",
     ));
     let pending_update: Rc<RefCell<Option<crate::update::Update>>> = Rc::new(RefCell::new(None));
-    let wemod_menu = MenuButton::builder().label("WeMod").build();
-    wemod_menu.set_tooltip_text(Some("Installer ou désinstaller WeMod"));
-    let wemod_pop = Popover::new();
-    let wemod_menu_box = GtkBox::new(Orientation::Vertical, 4);
-    wemod_menu_box.set_margin_start(6);
-    wemod_menu_box.set_margin_end(6);
-    wemod_menu_box.set_margin_top(6);
-    wemod_menu_box.set_margin_bottom(6);
-    let wemod_install_btn = Button::with_label("Installer WeMod");
-    wemod_install_btn.set_halign(gtk4::Align::Fill);
-    let wemod_uninstall_btn = Button::with_label("Désinstaller WeMod");
-    wemod_uninstall_btn.set_halign(gtk4::Align::Fill);
-    wemod_uninstall_btn.set_tooltip_text(Some("Supprime WeMod et ses données de connexion"));
-    wemod_menu_box.append(&wemod_install_btn);
-    wemod_menu_box.append(&wemod_uninstall_btn);
-    wemod_pop.set_child(Some(&wemod_menu_box));
-    wemod_menu.set_popover(Some(&wemod_pop));
 
     let list = ListBox::default();
+    list.set_selection_mode(gtk4::SelectionMode::None);
+    list.add_css_class("games-list");
     let scroll = ScrolledWindow::default();
     scroll.set_child(Some(&list));
 
     let status = Label::default();
     status.set_wrap(true);
-    status.set_margin_top(10);
+    status.set_xalign(0.0);
+    status.set_margin_top(4);
+    status.add_css_class("status-bar");
 
     // ---------- fenêtre principale (créée tôt : les handlers en ont besoin) ----
     let win = ApplicationWindow::builder()
         .application(app)
         .title(&format!("Copy Launcher {}", crate::config::VERSION))
         .default_width(1400)
-        .default_height(620)
+        .default_height(640)
         .build();
+
+    let refresh_all: Rc<dyn Fn()> = {
+        let l = list.clone();
+        let g = games.clone();
+        let r = root.clone();
+        let s = status.clone();
+        let rw = rows.clone();
+        let rn = running.clone();
+        Rc::new(move || {
+            refresh(&l, &g, &r, &s, &rw, &rn);
+        })
+    };
+
+    let wemod_banner = crate::ui_wemod::build_wemod_banner(&win, &root, &status, refresh_all.clone());
 
     // ---------- barre de titre -------------------------------------------------
     let search_btn = Button::default();
@@ -231,15 +240,59 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     bar.append(&deps_btn);
     bar.append(&data_btn);
     bar.append(&update_btn);
-    bar.append(&wemod_menu);
 
     content.append(&bar);
+    content.append(&wemod_banner);
     content.append(&scroll);
     scroll.set_vexpand(true);
     content.append(&status);
 
     // ---------- refresh (reconstruction des lignes) ---------------------------
     refresh(&list, &games, &root, &status, &rows, &running);
+
+    // ---------- surveillance automatique de fin de jeu (masque ■ Arrêter) -----
+    {
+        let l_w = list.clone();
+        let g_w = games.clone();
+        let r_w = root.clone();
+        let s_w = status.clone();
+        let rw_w = rows.clone();
+        let rn_w = running.clone();
+        gtk4::glib::timeout_add_local(std::time::Duration::from_millis(2500), move || {
+            let finished_keys: Vec<String> = {
+                let rb = rn_w.borrow();
+                rb.iter()
+                    .filter_map(|(k, &(gpid, _tpid, started))| {
+                        if started.elapsed() < std::time::Duration::from_secs(15) {
+                            return None;
+                        }
+                        let wrapper_alive =
+                            gpid > 0 && std::path::Path::new(&format!("/proc/{gpid}")).exists();
+                        if wrapper_alive {
+                            return None;
+                        }
+                        let exe = PathBuf::from(k);
+                        let pfx = r_w.game_prefix(&exe);
+                        if crate::prefix::game_process_running(&pfx, &exe) {
+                            None
+                        } else {
+                            Some(k.clone())
+                        }
+                    })
+                    .collect()
+            };
+            if !finished_keys.is_empty() {
+                {
+                    let mut rb = rn_w.borrow_mut();
+                    for k in &finished_keys {
+                        rb.remove(k);
+                    }
+                }
+                refresh(&l_w, &g_w, &r_w, &s_w, &rw_w, &rn_w);
+            }
+            gtk4::glib::ControlFlow::Continue
+        });
+    }
 
     // ---------- bouton "Ajouter un jeu" -----------------------------------------
     add_btn.connect_clicked({
@@ -278,9 +331,11 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
     // ---------- bouton "Dépendances" ---------------------------------------------
     deps_btn.connect_clicked({
         let w_deps = win.clone();
+        let root_deps = root.clone();
         let status_deps = status.clone();
+        let refresh_deps = refresh_all.clone();
         move |_| {
-            open_deps_window(&w_deps, &status_deps);
+            open_deps_window(&w_deps, &root_deps, &status_deps, refresh_deps.clone());
         }
     });
 
@@ -343,92 +398,6 @@ fn build_ui(app: &Application, root: crate::config::AppRoot) -> ApplicationWindo
             }
         });
     }
-
-    // ---------- menu "WeMod" (barre du haut) : installer / désinstaller ----
-    wemod_install_btn.connect_clicked({
-        let root_c = root.clone();
-        let status_c = status.clone();
-        let games_c = games.clone();
-        let list_c = list.clone();
-        let rows_c = rows.clone();
-        let running_c = running.clone();
-        let pop = wemod_pop.clone();
-        move |_| {
-            pop.popdown();
-            if crate::wemod::is_installed(&root_c) {
-                status_c.set_label(&format!(
-                    "WeMod est déjà installé ({}) — option « WeMod » dans les options d'un jeu pour le lancer avec ce jeu.",
-                    crate::wemod::pick_exe(&root_c).display()
-                ));
-                return;
-            }
-            status_c.set_label("Installation de WeMod… (copie locale ou téléchargement ~270 Mo)");
-            let busy = BusyWin::show(
-                "Installation de WeMod",
-                "Copie locale ou téléchargement (~270 Mo), puis extraction…",
-            );
-            let (tx, rx) = std::sync::mpsc::channel::<Result<PathBuf, String>>();
-            let root_t = root_c.clone();
-            std::thread::spawn(move || {
-                let r = crate::wemod::install(&root_t).map_err(|e| format!("{e:#}"));
-                let _ = tx.send(r);
-            });
-            let rx = Rc::new(RefCell::new(rx));
-            let st2 = status_c.clone();
-            let l2 = list_c.clone();
-            let g2 = games_c.clone();
-            let rw = rows_c.clone();
-            let rn = running_c.clone();
-            let r2 = root_c.clone();
-            gtk4::glib::timeout_add_local(std::time::Duration::from_millis(250), move || {
-                use std::sync::mpsc::TryRecvError;
-                match rx.borrow_mut().try_recv() {
-                    Ok(Ok(p)) => {
-                        busy.close();
-                        st2.set_label(&format!("WeMod installé : {}", p.display()));
-                        refresh(&l2, &g2, &r2, &st2, &rw, &rn);
-                        gtk4::glib::ControlFlow::Break
-                    }
-                    Ok(Err(e)) => {
-                        busy.close();
-                        st2.set_label(&format!("Installation de WeMod : échec — {}", e));
-                        gtk4::glib::ControlFlow::Break
-                    }
-                    Err(TryRecvError::Empty) => gtk4::glib::ControlFlow::Continue,
-                    Err(_) => {
-                        busy.close();
-                        gtk4::glib::ControlFlow::Break
-                    }
-                }
-            });
-        }
-    });
-
-    wemod_uninstall_btn.connect_clicked({
-        let root_c = root.clone();
-        let status_c = status.clone();
-        let games_c = games.clone();
-        let list_c = list.clone();
-        let rows_c = rows.clone();
-        let running_c = running.clone();
-        let pop = wemod_pop.clone();
-        move |_| {
-            pop.popdown();
-            if !crate::wemod::is_installed(&root_c) {
-                status_c.set_label("WeMod n'est pas installé.");
-                return;
-            }
-            match crate::wemod::uninstall(&root_c) {
-                Ok(()) => {
-                    status_c.set_label("WeMod désinstallé.");
-                    refresh(&list_c, &games_c, &root_c, &status_c, &rows_c, &running_c);
-                }
-                Err(e) => status_c.set_label(&format!(
-                    "Désinstallation de WeMod : échec — {e:#}"
-                )),
-            }
-        }
-    });
 
     // ---------- bouton "Rechercher un jeu" (Steam / Heroic / Faugus) ----------
     search_btn.connect_clicked({
@@ -929,9 +898,15 @@ fn spawn_relaunch() -> Result<(), String> {
     crate::update::spawn_relaunch()
 }
 
-/// Fenêtre « Dépendances » : affiche l'état des dépendances runtime/build et
-/// propose l'installation asynchrone (pkexec/sudo) des paquets système manquants.
-fn open_deps_window(parent: &ApplicationWindow, status: &Label) {
+/// Fenêtre « Dépendances » : affiche l'état des dépendances runtime/build,
+/// propose l'installation asynchrone (pkexec/sudo) des paquets système manquants,
+/// et centralise l'état d'installation + désinstallation de WeMod.
+fn open_deps_window(
+    parent: &ApplicationWindow,
+    root: &crate::config::AppRoot,
+    status: &Label,
+    on_changed: Rc<dyn Fn()>,
+) {
     let report = crate::deps::check_all();
     let missing = report
         .distro
@@ -940,30 +915,48 @@ fn open_deps_window(parent: &ApplicationWindow, status: &Label) {
         .unwrap_or_default();
 
     if report.missing_runtime.is_empty() && report.missing_build.is_empty() && missing.is_empty() {
-        status.set_label("Dépendances : tout est déjà installé ✓");
+        status.set_label("Dépendances système : tout est déjà installé ✓");
     }
 
     let win = Window::new();
-    win.set_title(Some("Dépendances système"));
+    win.set_title(Some("Dépendances & WeMod"));
     win.set_transient_for(Some(parent));
     win.set_modal(true);
-    win.set_default_size(580, -1);
+    win.set_default_size(620, -1);
 
-    let content = GtkBox::new(Orientation::Vertical, 12);
-    content.set_margin_start(18);
-    content.set_margin_end(18);
-    content.set_margin_top(16);
-    content.set_margin_bottom(16);
+    let content = GtkBox::new(Orientation::Vertical, 14);
+    content.set_margin_start(20);
+    content.set_margin_end(20);
+    content.set_margin_top(18);
+    content.set_margin_bottom(18);
+
+    // --- Section 1 : WeMod (emplacement exact + installer / désinstaller) ---
+    let wemod_hdr = Label::new(Some("WeMod (trainers interactifs)"));
+    wemod_hdr.set_xalign(0.0);
+    wemod_hdr.add_css_class("title-4");
+    content.append(&wemod_hdr);
+
+    let wemod_card = crate::ui_wemod::build_deps_wemod_section(&win, root, status, on_changed);
+    content.append(&wemod_card);
+
+    // --- Section 2 : Paquets système Linux ---
+    let sys_hdr = Label::new(Some("Paquets et outils système"));
+    sys_hdr.set_xalign(0.0);
+    sys_hdr.add_css_class("title-4");
+    content.append(&sys_hdr);
+
+    let sys_card = GtkBox::new(Orientation::Vertical, 10);
+    sys_card.add_css_class("deps-card");
 
     let summary = Label::new(Some(&report.render()));
     summary.set_xalign(0.0);
     summary.set_wrap(true);
     summary.set_selectable(true);
     summary.add_css_class("monospace");
-    content.append(&summary);
+    sys_card.append(&summary);
 
     let pkgs_txt = if missing.is_empty() {
-        "Tous les paquets requis sont déjà installés ✓".to_string()
+        "✓ Tous les paquets système requis sont installés".to_string()
     } else {
         format!("Paquets à installer : {}", missing.join(" "))
     };
@@ -971,7 +964,11 @@ fn open_deps_window(parent: &ApplicationWindow, status: &Label) {
     pkgs_lbl.set_xalign(0.0);
     pkgs_lbl.set_wrap(true);
     pkgs_lbl.set_selectable(true);
-    content.append(&pkgs_lbl);
+    if missing.is_empty() {
+        pkgs_lbl.add_css_class("wemod-ok-title");
+    }
+    sys_card.append(&pkgs_lbl);
+    content.append(&sys_card);
 
     let result = Label::default();
     result.set_xalign(0.0);
@@ -1165,7 +1162,7 @@ fn spawn_trainer_download(
     });
 }
 
-/// Reconstruit toutes les lignes du ListBox.
+/// Reconstruit toutes les lignes du ListBox et synchronise la bannière WeMod.
 fn refresh(
     list: &ListBox,
     games: &Rc<RefCell<crate::config::GameList>>,
@@ -1174,6 +1171,7 @@ fn refresh(
     rows: &Rows,
     running: &Running,
 ) {
+    crate::ui_wemod::sync_banner_from_list(list, root);
     // Vider le ListBox en retirant les lignes mémorisées. On retire d'abord
     // par widget (les refs mémorisées peuvent être périmées si la liste
     // contient déjà un autre widget à ce poste), puis on vide le reste via
@@ -1212,9 +1210,31 @@ fn game_row(
     rows: &Rows,
     running: &Running,
 ) -> GtkBox {
-    let row = GtkBox::new(Orientation::Horizontal, 10);
-    row.set_margin_top(8);
-    row.set_margin_bottom(8);
+    let key_str = game.exe.to_string_lossy().into_owned();
+    let pfx_dir = root.game_prefix(&game.exe);
+    let is_running = if running.borrow().contains_key(&key_str) {
+        true
+    } else if pfx_dir.exists() && crate::prefix::game_process_running(&pfx_dir, &game.exe) {
+        running.borrow_mut().insert(
+            key_str.clone(),
+            (
+                0,
+                None,
+                std::time::Instant::now() - std::time::Duration::from_secs(30),
+            ),
+        );
+        true
+    } else {
+        false
+    };
+
+    let row = GtkBox::new(Orientation::Horizontal, 12);
+    row.add_css_class("game-card");
+    if is_running {
+        row.add_css_class("game-card-running");
+    }
+    row.set_margin_top(2);
+    row.set_margin_bottom(2);
 
     // ---------- icône « modifier » devant l'entrée du jeu ----------
     let edit_btn = Button::default();
@@ -1239,11 +1259,13 @@ fn game_row(
 
     let cover = crate::ui_metadata::cover_widget(root, &game.exe);
 
-    let vbox = GtkBox::new(Orientation::Vertical, 2);
+    let vbox = GtkBox::new(Orientation::Vertical, 3);
+    vbox.set_valign(gtk4::Align::Center);
     let name = Label::new(Some(&game.name));
     name.set_xalign(0.0);
     name.set_hexpand(true);
     name.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+    name.add_css_class("game-title");
     let cached_meta = crate::metadata::load_cached(root, &game.exe);
     if let Some(ref meta) = cached_meta {
         if !meta.short_description.is_empty() {
@@ -1309,8 +1331,10 @@ fn game_row(
     proton_combo.set_selected(initial.unwrap_or(0));
     proton_combo.set_tooltip_text(Some("Proton utilisé pour lancer ce jeu"));
     let proton_box = GtkBox::new(Orientation::Vertical, 2);
+    proton_box.set_valign(gtk4::Align::Center);
     let pl = Label::new(Some("Proton"));
     pl.set_halign(gtk4::Align::Start);
+    pl.add_css_class("field-caption");
     proton_box.append(&pl);
     proton_box.append(&proton_combo);
 
@@ -1337,8 +1361,10 @@ fn game_row(
                 .collect::<Vec<_>>().join("\n")
         )));
         let tbox = GtkBox::new(Orientation::Vertical, 2);
+        tbox.set_valign(gtk4::Align::Center);
         let tl = Label::new(Some("Trainer"));
         tl.set_halign(gtk4::Align::Start);
+        tl.add_css_class("field-caption");
         tbox.append(&tl);
         tbox.append(&tcombo);
         trainer_box = Some(tbox);
@@ -1348,17 +1374,40 @@ fn game_row(
     let launch_btn = Button::default();
     let lb = Label::new(Some("▶ Lancer"));
     launch_btn.set_child(Some(&lb));
+    launch_btn.add_css_class("btn-launch-green");
+    launch_btn.set_valign(gtk4::Align::Center);
+    launch_btn.set_tooltip_text(Some("Lancer le jeu (et son trainer FLiNG s'il est présent)"));
+    launch_btn.set_visible(!is_running);
+
+    let wemod_launch_btn = Button::default();
+    let wlbl = Label::new(Some("⚡ Lancer avec WeMod"));
+    wemod_launch_btn.set_child(Some(&wlbl));
+    wemod_launch_btn.add_css_class("btn-wemod-blue");
+    wemod_launch_btn.set_valign(gtk4::Align::Center);
+    wemod_launch_btn.set_tooltip_text(Some(
+        "Lancer ce jeu avec WeMod dans son préfixe Proton dédié",
+    ));
+    wemod_launch_btn.set_visible(!is_running);
+
+    let running_badge = Label::new(Some("● En cours"));
+    running_badge.add_css_class("badge-running");
+    running_badge.set_valign(gtk4::Align::Center);
+    running_badge.set_visible(is_running);
 
     let stop_btn = Button::default();
     let sb = Label::new(Some("■ Arrêter"));
     stop_btn.set_child(Some(&sb));
+    stop_btn.add_css_class("btn-stop-red");
+    stop_btn.set_valign(gtk4::Align::Center);
+    stop_btn.set_tooltip_text(Some("Arrêter le jeu et tous les processus de son préfixe"));
+    stop_btn.set_visible(is_running);
 
-    // Menu « Options » de la ligne : regroupe WeMod, les trainers, Sync et
-    // Retirer pour ne pas encombrer la ligne.
-    let wemod_installed = crate::wemod::is_installed(root);
+    // Menu « Options » de la ligne : regroupe Infos, trainers FLiNG, Sync,
+    // Logs, options de lancement et Retirer.
     let options_btn = MenuButton::builder().label("⚙ Options").build();
+    options_btn.set_valign(gtk4::Align::Center);
     options_btn.set_tooltip_text(Some(
-        "Options du jeu : WeMod, trainers, synchro des sauvegardes, retirer",
+        "Options du jeu : fiche infos, trainers FLiNG, synchro des sauvegardes, logs et retrait",
     ));
     let options_pop = Popover::new();
     let options_box = GtkBox::new(Orientation::Vertical, 4);
@@ -1431,9 +1480,6 @@ fn game_row(
         }
     });
 
-    let wemod_btn = Button::with_label("WeMod");
-    wemod_btn.set_tooltip_text(Some("Lancer WeMod + ce jeu (dans le même préfixe Proton)"));
-
     let remove_btn = Button::default();
     remove_btn.set_hexpand(true);
     let rb_box = GtkBox::new(Orientation::Horizontal, 4);
@@ -1443,6 +1489,18 @@ fn game_row(
     rb.set_margin_start(6);
     rb_box.append(&rb);
     remove_btn.set_child(Some(&rb_box));
+
+    let refresh_row_cb: Rc<dyn Fn()> = {
+        let l_c = list.clone();
+        let g_c = games.clone();
+        let r_c = root.clone();
+        let st_c = status.clone();
+        let rw_c = rows.clone();
+        let rn_c = running.clone();
+        Rc::new(move || {
+            refresh(&l_c, &g_c, &r_c, &st_c, &rw_c, &rn_c);
+        })
+    };
 
     // ---------- Lancer : jeu (+ trainer choisi) dans son préfixe ----------
     launch_btn.connect_clicked({
@@ -1455,8 +1513,60 @@ fn game_row(
         let pc = proton_combo.clone();
         let tc = trainer_combo.clone();
         let trs = trainers.clone();
+        let on_state = refresh_row_cb.clone();
         move |_| {
-            prelaunch(&r, &g0, &st, &g2, &rn, &tc, &trs, &pp, &pc, false);
+            prelaunch(
+                &r,
+                &g0,
+                &st,
+                &g2,
+                &rn,
+                &tc,
+                &trs,
+                &pp,
+                &pc,
+                false,
+                on_state.clone(),
+            );
+        }
+    });
+
+    // ---------- Lancer avec WeMod : direct si installé, sinon guide vers l'installation ----------
+    wemod_launch_btn.connect_clicked({
+        let r = root.clone();
+        let g0 = game.clone();
+        let st = status.clone();
+        let g2 = games.clone();
+        let rn = running.clone();
+        let pp = proton_paths.clone();
+        let pc = proton_combo.clone();
+        let on_state = refresh_row_cb.clone();
+        move |btn| {
+            if crate::wemod::is_installed(&r) {
+                prelaunch(
+                    &r,
+                    &g0,
+                    &st,
+                    &g2,
+                    &rn,
+                    &None,
+                    &[],
+                    &pp,
+                    &pc,
+                    true,
+                    on_state.clone(),
+                );
+            } else {
+                let parent_win = btn.root().and_then(|rt| rt.downcast::<Window>().ok());
+                crate::ui_wemod::open_wemod_missing_dialog(
+                    parent_win.as_ref(),
+                    &r,
+                    &g0.name,
+                    &st,
+                    on_state.clone(),
+                    None,
+                );
+            }
         }
     });
 
@@ -1467,44 +1577,31 @@ fn game_row(
         let exe = game.exe.clone();
         let g0 = game.clone();
         let r = root.clone();
+        let on_state = refresh_row_cb.clone();
         move |_| {
             let pfx = r.game_prefix(&exe);
             let proton = g0.proton.clone();
             let key = exe.to_string_lossy().into_owned();
             match rn.borrow_mut().remove(&key) {
-                Some((gpid, tpid)) => {
+                Some((gpid, tpid, _)) => {
                     // Le pid du wrapper proton meurt tout de suite et chaque
                     // processus Wine est dans sa propre session : on arrête
                     // via wineserver -k + balayage /proc du préfixe.
                     crate::prefix::stop_prefix(&pfx, proton.as_deref().map(std::path::Path::new));
-                    crate::prefix::stop(gpid);
+                    if gpid > 0 {
+                        crate::prefix::stop(gpid);
+                    }
                     if let Some(tp) = tpid {
                         crate::prefix::stop(tp);
                     }
-                    st.set_label("Jeu arrêté (processus du préfixe terminés).");
+                    st.set_label(&format!("« {} » arrêté (processus du préfixe terminés).", g0.name));
                 }
                 None => {
-                    // Sans entrée dans `running`, on tente quand même le
-                    // préfixe (cas d'un jeu lancé hors suivi ou d'une vieille
-                    // session) pour ne pas laisser le jeu tourner.
                     crate::prefix::stop_prefix(&pfx, proton.as_deref().map(std::path::Path::new));
-                    st.set_label("Aucun processus en cours pour ce jeu.");
+                    st.set_label(&format!("« {} » arrêté.", g0.name));
                 }
             }
-        }
-    });
-
-    // ---------- WeMod : lance WeMod + le jeu dans le même préfixe ----------
-    wemod_btn.connect_clicked({
-        let r = root.clone();
-        let g0 = game.clone();
-        let st = status.clone();
-        let g2 = games.clone();
-        let rn = running.clone();
-        let pp = proton_paths.clone();
-        let pc = proton_combo.clone();
-        move |_| {
-            prelaunch(&r, &g0, &st, &g2, &rn, &None, &[], &pp, &pc, true);
+            (on_state)();
         }
     });
 
@@ -1583,9 +1680,11 @@ fn game_row(
             let key = exe.to_string_lossy().into_owned();
             let pfx = r.game_prefix(&exe);
             let proton = g0.proton.clone();
-            if let Some((gpid, tpid)) = rn.borrow_mut().remove(&key) {
+            if let Some((gpid, tpid, _)) = rn.borrow_mut().remove(&key) {
                 crate::prefix::stop_prefix(&pfx, proton.as_deref().map(std::path::Path::new));
-                crate::prefix::stop(gpid);
+                if gpid > 0 {
+                    crate::prefix::stop(gpid);
+                }
                 if let Some(tp) = tpid {
                     crate::prefix::stop(tp);
                 }
@@ -1605,13 +1704,8 @@ fn game_row(
         }
     });
 
-    // Construction du menu Options (l'option WeMod n'est ajoutée que si WeMod
-    // est installé : sinon elle n'apparaît pas dans les options du jeu).
+    // Construction du menu Options.
     options_box.append(&info_btn);
-    if wemod_installed {
-        options_box.append(&wemod_btn);
-        close_popover_on_click(&wemod_btn, &options_pop);
-    }
     options_box.append(&trainer_btn);
     options_box.append(&find_btn);
     options_box.append(&sync_btn);
@@ -1642,6 +1736,8 @@ fn game_row(
     }
     row.append(&proton_box);
     row.append(&launch_btn);
+    row.append(&wemod_launch_btn);
+    row.append(&running_badge);
     row.append(&stop_btn);
     row.append(&options_btn);
     vbox.set_vexpand(true);
@@ -2120,6 +2216,7 @@ fn expand_user_path(s: &str) -> PathBuf {
 /// Steam sans client Steam lancé, avertissement du risque de blocage avant le
 /// menu principal. Puis lancement effectif (normal ou WeMod).
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn prelaunch(
     root: &crate::config::AppRoot,
     game0: &crate::config::Game,
@@ -2131,6 +2228,7 @@ fn prelaunch(
     proton_paths: &[PathBuf],
     proton_combo: &DropDown,
     we_mod: bool,
+    on_state_change: Rc<dyn Fn()>,
 ) {
     let sel_proton = {
         let i = proton_combo.selected();
@@ -2177,6 +2275,7 @@ fn prelaunch(
         let trs = trainers.to_vec();
         let pc = proton_combo.clone();
         let pdir_arg = prefix_dir.clone();
+        let on_state = on_state_change.clone();
         open_proton_clean_confirm(
             &g.name,
             &pdir_arg,
@@ -2197,7 +2296,7 @@ fn prelaunch(
                         g3.name
                     ));
                 }
-                steam_gate_then_launch(&r, &g3, &st, &g2, &rn, &tc, &trs, we_mod);
+                steam_gate_then_launch(&r, &g3, &st, &g2, &rn, &tc, &trs, we_mod, on_state.clone());
             },
             move || {
                 // annulé : le menu Proton revient à la version enregistrée
@@ -2208,7 +2307,15 @@ fn prelaunch(
     }
     // (2) Jeu Steam sans client lancé → avertissement, puis lancement.
     steam_gate_then_launch(
-        root, &g, status, games, running, trainer_combo, trainers, we_mod,
+        root,
+        &g,
+        status,
+        games,
+        running,
+        trainer_combo,
+        trainers,
+        we_mod,
+        on_state_change,
     );
 }
 
@@ -2224,6 +2331,7 @@ fn steam_gate_then_launch(
     trainer_combo: &Option<DropDown>,
     trainers: &[PathBuf],
     we_mod: bool,
+    on_state_change: Rc<dyn Fn()>,
 ) {
     if crate::prefix::is_steam_game(&game.exe) && !crate::prefix::steam_client_running() {
         let appid = crate::prefix::steam_appid(&game.exe);
@@ -2235,11 +2343,19 @@ fn steam_gate_then_launch(
         let tc = trainer_combo.clone();
         let trs = trainers.to_vec();
         open_steam_client_confirm(game, appid, move || {
-            do_launch_or_wemod(&r, &g, &st, &g2, &rn, &tc, &trs, we_mod);
+            do_launch_or_wemod(&r, &g, &st, &g2, &rn, &tc, &trs, we_mod, on_state_change.clone());
         });
     } else {
         do_launch_or_wemod(
-            root, game, status, games, running, trainer_combo, trainers, we_mod,
+            root,
+            game,
+            status,
+            games,
+            running,
+            trainer_combo,
+            trainers,
+            we_mod,
+            on_state_change,
         );
     }
 }
@@ -2255,16 +2371,27 @@ fn do_launch_or_wemod(
     trainer_combo: &Option<DropDown>,
     trainers: &[PathBuf],
     we_mod: bool,
+    on_state_change: Rc<dyn Fn()>,
 ) {
     if we_mod {
-        wemod_launch_game(root, game, status, games, running);
+        wemod_launch_game(root, game, status, games, running, on_state_change);
     } else {
-        launch_game(root, game, status, games, running, trainer_combo, trainers);
+        launch_game(
+            root,
+            game,
+            status,
+            games,
+            running,
+            trainer_combo,
+            trainers,
+            on_state_change,
+        );
     }
 }
 
 /// Lancement effectif du jeu (+ trainer choisi) : persistance du Proton dans
 /// games.json, lancement dans le préfixe dédié, suivi des processus en cours.
+#[allow(clippy::too_many_arguments)]
 fn launch_game(
     root: &crate::config::AppRoot,
     game: &crate::config::Game,
@@ -2273,6 +2400,7 @@ fn launch_game(
     running: &Running,
     trainer_combo: &Option<DropDown>,
     trainers: &[PathBuf],
+    on_state_change: Rc<dyn Fn()>,
 ) {
     {
         let mut gb = games.borrow_mut();
@@ -2290,7 +2418,10 @@ fn launch_game(
             let has_trainer = sel.is_some()
                 || crate::trainer::find_latest_trainer(root, &game.exe).is_some();
             let key = game.exe.to_string_lossy().into_owned();
-            running.borrow_mut().insert(key.clone(), (pid, None));
+            running
+                .borrow_mut()
+                .insert(key.clone(), (pid, None, std::time::Instant::now()));
+            (on_state_change)();
 
             if has_trainer {
                 status.set_label(&format!(
@@ -2338,6 +2469,7 @@ fn wemod_launch_game(
     status: &Label,
     games: &Rc<RefCell<crate::config::GameList>>,
     running: &Running,
+    on_state_change: Rc<dyn Fn()>,
 ) {
     {
         let mut gb = games.borrow_mut();
@@ -2390,8 +2522,10 @@ fn wemod_launch_game(
                 if let Some(b) = &busy {
                     b.close();
                 }
-                rn2.borrow_mut().insert(key.clone(), (gpid, Some(wpid)));
+                rn2.borrow_mut()
+                    .insert(key.clone(), (gpid, Some(wpid), std::time::Instant::now()));
                 st2.set_label(&format!("WeMod + « {} » lancés (pid {})", gname, gpid));
+                (on_state_change)();
                 gtk4::glib::ControlFlow::Break
             }
             Ok(Err(e)) => {

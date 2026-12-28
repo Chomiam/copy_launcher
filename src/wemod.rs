@@ -82,12 +82,46 @@ pub fn uninstall(root: &crate::config::AppRoot) -> Result<()> {
     Ok(())
 }
 
-/// Installe WeMod dans <programme>/wemod/wemod_bin.
-/// 1) copie d'une installation locale existante (~/wemod-launcher/wemod_data/
-///    wemod_bin) : WeMod 11.x, la dernière version qui fonctionne sous
-///    Wine/Proton (WeMod/Wand 12.x a des contrôles d'intégrité incompatibles) ;
-/// 2) sinon télécharge la dernière release officielle (API RELEASES wemod.com).
-pub fn install(root: &crate::config::AppRoot) -> Result<PathBuf> {
+/// Événement envoyé par `install_with_progress` vers l'interface GTK4.
+#[derive(Debug, Clone)]
+pub enum WemodInstallEvent {
+    Progress {
+        stage: String,
+        fraction: Option<f64>,
+        detail: String,
+    },
+    Finished(std::result::Result<PathBuf, String>),
+}
+
+/// Installe WeMod dans `<programme>/wemod/wemod_bin` en envoyant des événements
+/// de progression en temps réel sur `tx` :
+/// 1) copie d'une installation locale existante (`~/wemod-launcher/wemod_data/wemod_bin`) ;
+/// 2) sinon télécharge la dernière release officielle (`RELEASES` wemod.com).
+pub fn install_with_progress(
+    root: &crate::config::AppRoot,
+    tx: std::sync::mpsc::Sender<WemodInstallEvent>,
+) {
+    let res = install_inner(root, &tx).map_err(|e| format!("{e:#}"));
+    let _ = tx.send(WemodInstallEvent::Finished(res));
+}
+
+fn emit_progress(
+    tx: &std::sync::mpsc::Sender<WemodInstallEvent>,
+    stage: impl Into<String>,
+    fraction: Option<f64>,
+    detail: impl Into<String>,
+) {
+    let _ = tx.send(WemodInstallEvent::Progress {
+        stage: stage.into(),
+        fraction,
+        detail: detail.into(),
+    });
+}
+
+fn install_inner(
+    root: &crate::config::AppRoot,
+    tx: &std::sync::mpsc::Sender<WemodInstallEvent>,
+) -> Result<PathBuf> {
     let dir = wemod_root(root);
     let bin = wemod_bin(root);
     std::fs::create_dir_all(&dir).context("création du dossier wemod/")?;
@@ -97,6 +131,12 @@ pub fn install(root: &crate::config::AppRoot) -> Result<PathBuf> {
         let base = PathBuf::from(&home).join("wemod-launcher/wemod_data");
         let src = base.join("wemod_bin");
         if src.join("WeMod.exe").is_file() {
+            emit_progress(
+                tx,
+                "Copie de l'installation WeMod locale détectée…",
+                None,
+                format!("Source : {}", src.display()),
+            );
             if !bin.join("WeMod.exe").is_file() {
                 copy_dir(&src, &bin).context("copie de WeMod depuis ~/wemod-launcher")?;
             }
@@ -104,14 +144,29 @@ pub fn install(root: &crate::config::AppRoot) -> Result<PathBuf> {
             // données (une session ne doit pas être perdue quand on change de
             // dossier). Amorcé avec la session la plus récente de la machine.
             let _ = ensure_login_dir(root);
+            emit_progress(
+                tx,
+                "Vérification du composant graphique DWriteCore.dll…",
+                Some(0.92),
+                "Compatibilité rendu Chromium sous Wine/Proton",
+            );
             ensure_dwritecore(&bin);
+            emit_progress(tx, "Installation terminée ✓", Some(1.0), "");
             return Ok(pick_exe(root));
         }
     }
 
     // 2) téléchargement de la dernière release (Wand/WeMod 12.x)
-    download_latest(&dir)?;
+    download_latest(&dir, tx)?;
+    let _ = ensure_login_dir(root);
+    emit_progress(
+        tx,
+        "Installation du composant DWriteCore.dll…",
+        Some(0.95),
+        "Correctif de rendu graphique pour Wine / Proton",
+    );
     ensure_dwritecore(&bin);
+    emit_progress(tx, "Installation terminée ✓", Some(1.0), "");
     Ok(pick_exe(root))
 }
 
@@ -136,7 +191,7 @@ pub fn launch_with_game(
 ) -> Result<(u32, u32)> {
     if !is_installed(root) {
         anyhow::bail!(
-            "WeMod n'est pas installé — clique sur le bouton « WeMod » en haut de la fenêtre pour l'installer"
+            "WeMod n'est pas installé — utilise la bannière « Installer WeMod » ou la fenêtre « Dépendances » pour l'installer"
         );
     }
     let prefix_dir = root.game_prefix(&game.exe);
@@ -789,18 +844,127 @@ fn curl_to(url: &str, dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Extrait `(url, taille_en_octets)` depuis le manifeste Squirrel `RELEASES`
+/// (`<sha1> <url> <taille>`). Privilégie un paquet `-full.nupkg` si plusieurs
+/// lignes sont présentes.
+fn parse_releases_entry(rel: &str) -> Option<(String, Option<u64>)> {
+    let mut fallback: Option<(String, Option<u64>)> = None;
+    for raw_line in rel.lines() {
+        let line = raw_line.trim().trim_start_matches('\u{feff}');
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(url_idx) = tokens.iter().position(|t| t.starts_with("http")) else {
+            continue;
+        };
+        let url = tokens[url_idx].to_string();
+        let size = tokens
+            .iter()
+            .skip(url_idx + 1)
+            .find_map(|t| t.parse::<u64>().ok());
+        if url.contains("-full.nupkg") {
+            return Some((url, size));
+        }
+        if fallback.is_none() {
+            fallback = Some((url, size));
+        }
+    }
+    fallback
+}
+
+fn curl_to_with_progress(
+    url: &str,
+    dest: &Path,
+    expected_size: Option<u64>,
+    tx: &std::sync::mpsc::Sender<WemodInstallEvent>,
+) -> Result<()> {
+    let _ = std::fs::remove_file(dest);
+    let mut child = Command::new("curl")
+        .args(["-fL", "-sS", "--max-time", "900", "-o"])
+        .arg(dest)
+        .arg(url)
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .context("impossible de lancer curl pour télécharger WeMod")?;
+
+    loop {
+        let downloaded = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+        match expected_size.filter(|&tot| tot > 0) {
+            Some(total) => {
+                let raw = (downloaded as f64 / total as f64).clamp(0.0, 1.0);
+                // Réserve 0..85 % de la barre totale au téléchargement (~270 Mo)
+                let bar_frac = 0.03 + raw * 0.82;
+                let pct = (raw * 100.0).round() as u32;
+                emit_progress(
+                    tx,
+                    format!("Téléchargement de WeMod… ({pct} %)"),
+                    Some(bar_frac),
+                    format!(
+                        "{:.1} Mo / {:.1} Mo",
+                        downloaded as f64 / 1_048_576.0,
+                        total as f64 / 1_048_576.0
+                    ),
+                );
+            }
+            None => {
+                emit_progress(
+                    tx,
+                    "Téléchargement de WeMod…",
+                    None,
+                    format!("{:.1} Mo téléchargés", downloaded as f64 / 1_048_576.0),
+                );
+            }
+        }
+
+        match child.try_wait().context("erreur suivi processus curl")? {
+            Some(status) => {
+                if !status.success() {
+                    let mut err = String::new();
+                    if let Some(mut se) = child.stderr.take() {
+                        use std::io::Read;
+                        let _ = se.read_to_string(&mut err);
+                    }
+                    let _ = std::fs::remove_file(dest);
+                    let detail = err.trim();
+                    if detail.is_empty() {
+                        anyhow::bail!("curl a échoué sur {} ({})", url, status);
+                    } else {
+                        anyhow::bail!("curl a échoué sur {} : {}", url, detail);
+                    }
+                }
+                break;
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    }
+    Ok(())
+}
+
 /// Télécharge la dernière release officielle (fichier RELEASES : "<sha1> <url> <taille>")
 /// et extrait lib/netXX/* vers wemod_bin/ (même logique que le paquet scoop).
-fn download_latest(dir: &Path) -> Result<()> {
+fn download_latest(
+    dir: &Path,
+    tx: &std::sync::mpsc::Sender<WemodInstallEvent>,
+) -> Result<()> {
+    emit_progress(
+        tx,
+        "Récupération des informations de version WeMod…",
+        Some(0.02),
+        "api.wemod.com",
+    );
     let rel = curl_text("https://api.wemod.com/client/channels/stable/RELEASES")?;
-    let url = rel
-        .lines()
-        .flat_map(|l| l.split_whitespace())
-        .find(|t| t.starts_with("http"))
-        .context("URL de téléchargement WeMod introuvable (RELEASES)")?
-        .to_string();
+    let (url, expected_size) =
+        parse_releases_entry(&rel).context("URL de téléchargement WeMod introuvable (RELEASES)")?;
     let nupkg = dir.join("WeMod.nupkg");
-    curl_to(&url, &nupkg)?;
+    curl_to_with_progress(&url, &nupkg, expected_size, tx)?;
+
+    emit_progress(
+        tx,
+        "Extraction de l'archive WeMod…",
+        Some(0.88),
+        "Décompression des binaires (unzip)…",
+    );
     let tmp = dir.join(".extract");
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp)?;
@@ -876,4 +1040,21 @@ fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_releases_entry;
+
+    #[test]
+    fn parses_releases_with_bom_and_prefers_full_nupkg() {
+        let sample = "\u{feff}AAA111 https://storage-cdn.wemod.com/app/releases/stable/Wand-12.81.0-delta.nupkg 14200000\n\
+                      F7084F https://storage-cdn.wemod.com/app/releases/stable/Wand-12.82.0-full.nupkg 273225028\n";
+        let (url, size) = parse_releases_entry(sample).expect("entry");
+        assert_eq!(
+            url,
+            "https://storage-cdn.wemod.com/app/releases/stable/Wand-12.82.0-full.nupkg"
+        );
+        assert_eq!(size, Some(273_225_028));
+    }
 }
